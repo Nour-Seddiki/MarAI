@@ -62,6 +62,18 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_override("train.lr")
 
+    def test_extends(self):
+        v2 = load_config("debug_v2")
+        self.assertEqual(v2.name, "debug_v2")
+        self.assertEqual(v2.paths.ckpt_dir, "ckpt_v2")
+        self.assertEqual(v2.data.stage1_examples, 6000)
+        self.assertEqual(v2.data.stage1_mix.chat, 0.25)
+        self.assertEqual(v2.data.stage1_mix.mot_code, 0.0)
+        self.assertTrue(v2.model.load_in_4bit)              # inherited from debug
+        self.assertEqual(v2.judge.model, "qwen3.5:9b")      # inherited from debug
+        self.assertEqual(v2.runtime.cuda_memory_fraction, 0.8)
+        self.assertEqual(load_config("debug").data.stage1_file, "sft_think.jsonl")  # v1 untouched
+
     def test_overlay_by_path(self):
         cfg = load_config(CONFIG_DIR / "full.yaml")
         self.assertEqual(cfg.name, "full")

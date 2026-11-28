@@ -1,0 +1,21 @@
+# Stage 1 v2 on the laptop: same as debug, with a data mix aimed at the v1 failures.
+# v1 results (README): chat prompts never stopped thinking (no chat data), code ended the
+# turn without </think>, and the long R1 "Okay... Hmm... Wait" style made the 0.6B ramble.
+# Separate ckpt/data/report names so v1 stays intact for comparison (reports/debug_v2/).
+extends: debug
+
+paths:
+  ckpt_dir: ckpt_v2
+
+data:
+  stage1_file: sft_think_v2.jsonl
+  stage1_examples: 6000
+  stage1_mix:
+    mot_math: 0.05        # only the shortest real R1 traces (mot_max_tokens below)
+    mot_code: 0.0
+    omi_math: 0.35        # concise step-by-step math: same skill, short thinking
+    oci_code: 0.35        # plan -> </think> -> code, the weakest format case
+    chat: 0.25            # general chat with a short plan; ~20% multi-turn
+  mot_max_tokens: 700
+  chat_multiturn_frac: 0.2
+  stage4_file: rl_prompts_v2.jsonl

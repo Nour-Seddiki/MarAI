@@ -86,7 +86,7 @@ def main(argv: list[str] | None = None):
     want = targets(asdict(cfg.data.stage4_mix), n)
     tok = AutoTokenizer.from_pretrained(cfg.model.policy)
     banned = eval_keys(data_dir)
-    sft = data_dir / "sft_think.jsonl"
+    sft = data_dir / cfg.data.stage1_file
     if sft.exists():
         banned |= {json.loads(line)["key"] for line in sft.open(encoding="utf-8")}
     raw = data_dir / "raw" / "stage1"
@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None):
     rows += code_rows
 
     rng.shuffle(rows)
-    out = data_dir / "rl_prompts.jsonl"
+    out = data_dir / cfg.data.stage4_file
     with out.open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")

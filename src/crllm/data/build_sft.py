@@ -19,6 +19,7 @@ data/cache/teacher_plans.jsonl, so an interrupted build resumes where it stopped
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import logging
 import random
@@ -116,6 +117,51 @@ def read_oci(path: Path, max_chars: int, rng: random.Random) -> Iterator[dict]:
         yield {"question": t["input"][i], "solution": t["output"][i].strip(), "src_id": str(t["id"][i])}
 
 
+CHAT_SOURCES = ("smol-magpie-ultra-short", "openhermes-50k", "smol-contraints")
+
+CHAT_TEACHER_PROMPT = """You are writing the private reasoning an assistant does before replying in a conversation.
+
+Conversation so far:
+<<<{conversation}>>>
+
+The reply the assistant will give (for your reference only):
+<<<{reply}>>>
+
+Write the brief thinking that leads to this reply, in 2 to 5 short plain-text sentences: what the user is asking for, the key points to cover, and the format or tone to use. Think as if you have not seen the reply yet: do not mention it, do not quote it, and do not write the reply itself. Reply with the reasoning only."""
+
+
+def read_chat(rng: random.Random, max_chars: int, multiturn_frac: float) -> Iterator[dict]:
+    """HuggingFaceTB/smol-smoltalk general chat (from the local HF datasets cache).
+
+    Yields single-turn examples, and with probability `multiturn_frac` a 2-3 turn prefix of a
+    longer conversation; the last assistant reply is the target, earlier ones stay answers only.
+    """
+    import hashlib
+    import os
+
+    os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
+    from datasets import load_dataset
+
+    ds = load_dataset("HuggingFaceTB/smol-smoltalk", split="train")
+    idx = [i for i, s in enumerate(ds["source"]) if s in CHAT_SOURCES]
+    rng.shuffle(idx)
+    for i in idx:
+        msgs = [m for m in ds[i]["messages"] if m["role"] in ("user", "assistant")]
+        pairs = len(msgs) // 2
+        if pairs == 0 or any(msgs[j]["role"] != ("user" if j % 2 == 0 else "assistant") for j in range(2 * pairs)):
+            continue
+        k = min(pairs, rng.choice((2, 3))) if pairs >= 2 and rng.random() < multiturn_frac else 1
+        conv = msgs[: 2 * k]
+        reply, history = conv[-1]["content"].strip(), conv[:-1]
+        if not reply or sum(len(m["content"]) for m in conv) > max_chars:
+            continue
+        rendered = "\n".join(f"{m['role'].capitalize()}: {m['content']}" for m in history)
+        src = "chat:" + hashlib.sha1((rendered + "\x00" + reply).encode("utf-8")).hexdigest()[:16]
+        yield {"question": history[-1]["content"], "messages": history if k > 1 else None, "reply": reply,
+               "src_id": src, "teacher_prompt": CHAT_TEACHER_PROMPT.format(conversation=rendered[-3000:],
+                                                                         reply=reply[:2500])}
+
+
 # ---------------------------------------------------------------- teacher
 
 
@@ -153,8 +199,9 @@ def teacher_plans(judge: Judge, items: list[dict], cache: PlanCache, max_tokens:
     t0, done = time.time(), [0]
 
     def one(it):
+        prompt = it.get("teacher_prompt") or TEACHER_PROMPT.format(task=it["question"], solution=it["solution"])
         try:
-            raw = judge.chat(TEACHER_PROMPT.format(task=it["question"], solution=it["solution"]), max_tokens)
+            raw = judge.chat(prompt, max_tokens)
         except RuntimeError as e:
             log.warning("teacher failed for %s: %s", it["src_id"], e)
             return
@@ -196,17 +243,23 @@ class Selector:
         self.tok, self.max_len, self.banned, self.seen = tok, max_len, banned, set()
         self.rejects = Counter()
 
-    def accept(self, question: str, turn: str) -> dict | None:
-        """`turn` is a full wrap() turn; the stored completion drops the <think> prefill."""
+    def accept(self, question: str, turn: str, messages: list[dict] | None = None) -> dict | None:
+        """`turn` is a full wrap() turn; the stored completion drops the <think> prefill.
+
+        `messages` (multi-turn chat) replaces `question` as the prompt; `question` is then the
+        last user message, which is what the eval ban is checked against.
+        """
         key = prompt_key(question)
         if key in self.banned:
             self.rejects["in_eval"] += 1
             return None
-        if key in self.seen:
+        seen_key = key if not messages else prompt_key(" | ".join(m["content"] for m in messages))
+        if seen_key in self.seen:
             self.rejects["duplicate"] += 1
             return None
+        key = seen_key
         try:
-            prompt = build_prompt(question)
+            prompt = build_prompt(messages or question)
             completion = to_completion(turn) if is_prefilled(prompt) else turn
         except ValueError:
             self.rejects["bad_prompt"] += 1
@@ -228,10 +281,26 @@ def take(it: Iterator[dict], k: int, sel: Selector, source: str, make: Callable[
         completion = make(c) if make else c["completion"]
         if completion is None:
             continue
-        r = sel.accept(c["question"], completion)
+        r = sel.accept(c["question"], completion, c.get("messages"))
         if r:
-            out.append({**r, "source": source})
+            out.append({**r, "source": source, **({"turns": len(c["messages"]) // 2 + 1} if c.get("messages") else {})})
     return out
+
+
+def plan_and_take(judge, cands: list[dict], need: int, sel: Selector, source: str, cache: PlanCache,
+                  make: Callable[[dict], str | None], max_tokens: int) -> list[dict]:
+    """Teacher-plan candidates in chunks sized to what's still missing (+10%) until `need` are accepted."""
+    picked, pos = [], 0
+    log.info("teacher: %d %s plans needed (%d candidates, %d already cached)", need, source, len(cands),
+             sum(c["src_id"] in cache.plans for c in cands))
+    while len(picked) < need and pos < len(cands):
+        missing = need - len(picked)
+        chunk = cands[pos: pos + max(8, int(missing * 1.1))]
+        pos += len(chunk)
+        teacher_plans(judge, chunk, cache, max_tokens=max_tokens)
+        picked += take(iter(chunk), missing, sel, source, make=make)
+    log.info("%s: %d/%d (%d candidates planned)", source, len(picked), need, pos)
+    return picked
 
 
 # ---------------------------------------------------------------- main
@@ -262,24 +331,26 @@ def main(argv: list[str] | None = None) -> Path:
     want = targets(mix, n_total)
     paths = {name: fetch_shards(repo, c, s, raw, k) for name, (repo, c, s, k) in SOURCES.items() if name in want}
     chars = max_len * 3  # cheap prefilter before tokenizing (~3.5-4 chars per token)
+    mot_cap = cfg.data.mot_max_tokens or max_len  # lower = only the shortest R1 traces
     readers = {
-        "mot_math": lambda: read_mot(paths["mot_math"], max_len, rng),
-        "mot_code": lambda: read_mot(paths["mot_code"], max_len, rng),
+        "mot_math": lambda: read_mot(paths["mot_math"], mot_cap, rng),
+        "mot_code": lambda: read_mot(paths["mot_code"], mot_cap, rng),
         "omi_math": lambda: read_omi(paths["omi_math"][0], chars, rng),
-        "oci_code": lambda: read_oci(paths["oci_code"][0], chars, rng),
     }
 
     cache = PlanCache(data_dir / "cache" / "teacher_plans.jsonl")
-    judge = Judge(cfg.judge) if "oci_code" in want else None
+    judge = Judge(cfg.judge) if {"oci_code", "chat"} & set(want) else None
 
-    def oci_make(c):
-        plan = cache.plans.get(c["src_id"])
-        if not plan:
-            return None
-        try:
-            return wrap(plan, c["solution"])
-        except ValueError:
-            return None
+    def planned(answer_key):
+        def make(c):
+            plan = cache.plans.get(c["src_id"])
+            if not plan:
+                return None
+            try:
+                return wrap(plan, c[answer_key])
+            except ValueError:
+                return None
+        return make
 
     picked: dict[str, list[dict]] = {}
     for name in [s for s in ("mot_math", "mot_code", "omi_math") if s in want]:
@@ -291,25 +362,22 @@ def main(argv: list[str] | None = None) -> Path:
     if "oci_code" in want:
         want["oci_code"] += deficit if deficit > 0 else 0
         deficit = 0
-        need = want["oci_code"]
         cands = [c for c in read_oci(paths["oci_code"][0], chars, rng) if prompt_key(c["question"]) not in sel.banned]
-        picked["oci_code"], pos = [], 0
-        log.info("teacher: %d code plans needed (%d candidates, %d already cached)", need, len(cands),
-                 sum(c["src_id"] in cache.plans for c in cands))
-        while len(picked["oci_code"]) < need and pos < len(cands):
-            # plan in chunks sized to what is still missing (+10%), so failures don't cost a full extra pass
-            missing = need - len(picked["oci_code"])
-            chunk = cands[pos: pos + max(8, int(missing * 1.1))]
-            pos += len(chunk)
-            teacher_plans(judge, chunk, cache, max_tokens=cfg.data.teacher_max_tokens)
-            picked["oci_code"] += take(iter(chunk), missing, sel, "oci_code", make=oci_make)
-        log.info("oci_code: %d/%d (%d candidates planned)", len(picked["oci_code"]), need, pos)
+        picked["oci_code"] = plan_and_take(judge, cands, want["oci_code"], sel, "oci_code", cache,
+                                           planned("solution"), cfg.data.teacher_max_tokens)
+    if "chat" in want:
+        chat_rng = random.Random(cfg.seed + 1)  # own RNG: adding chat doesn't change the other sources' picks
+        cands = [c for c in itertools.islice(read_chat(chat_rng, chars, cfg.data.chat_multiturn_frac),
+                                             int(want["chat"] * 1.6) + 50)
+                 if prompt_key(c["question"]) not in sel.banned]
+        picked["chat"] = plan_and_take(judge, cands, want["chat"], sel, "chat", cache, planned("reply"),
+                                       cfg.data.teacher_max_tokens)
     if deficit > 0 and "omi_math" in want:  # no code source: top up with short math
         picked["omi_math"] += take(readers["omi_math"](), deficit, sel, "omi_math")
 
     rows = [r for rs in picked.values() for r in rs]
     rng.shuffle(rows)
-    out = data_dir / "sft_think.jsonl"
+    out = data_dir / cfg.data.stage1_file
     with out.open("w", encoding="utf-8") as f:
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")

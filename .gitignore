@@ -2,6 +2,7 @@
 # so the src/crllm/data/ package is NOT ignored
 /data/
 /ckpt/
+/ckpt_*/
 /reports/
 /wandb/
 /runs/

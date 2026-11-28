@@ -82,12 +82,12 @@ def main(argv: list[str] | None = None) -> Path:
     ck = cfg.path("ckpt_dir")
     base = args.base or str(ck / "stage1-merged")
     out_dir = ck / "stage4"
-    rows = load_prompts(cfg.path("data_dir") / "rl_prompts.jsonl")
+    rows = load_prompts(cfg.path("data_dir") / cfg.data.stage4_file)
     g = cfg.grpo
     if g.batch_size % g.num_generations:
         raise SystemExit(f"grpo.batch_size ({g.batch_size}) must be a multiple of num_generations ({g.num_generations})")
     log.info("stage 4: %d prompts from %s; base %s; %d steps x %d prompts x %d generations",
-             len(rows), cfg.path("data_dir") / "rl_prompts.jsonl", base, args.max_steps or g.steps,
+             len(rows), cfg.path("data_dir") / cfg.data.stage4_file, base, args.max_steps or g.steps,
              g.batch_size // g.num_generations * g.grad_accum, g.num_generations)
 
     model, tok = load_base(cfg, base, for_training=True)

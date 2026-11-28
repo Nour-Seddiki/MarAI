@@ -23,13 +23,11 @@ from crllm.runtime import apply_runtime
 
 log = logging.getLogger("crllm.sft")
 
-STAGE_DATA = {1: "sft_think.jsonl", 2: "cai_revised.jsonl"}
-
-
 def stage_paths(cfg, stage: int) -> tuple[str, Path, Path]:
     """(base model, data file, adapter output dir) for a stage."""
+    data_file = cfg.data.stage1_file if stage == 1 else "cai_revised.jsonl"
     base = cfg.model.policy if stage == 1 else str(cfg.path("ckpt_dir") / f"stage{stage - 1}-merged")
-    return base, cfg.path("data_dir") / STAGE_DATA[stage], cfg.path("ckpt_dir") / f"stage{stage}"
+    return base, cfg.path("data_dir") / data_file, cfg.path("ckpt_dir") / f"stage{stage}"
 
 
 def load_rows(path: Path, seed: int, eval_n: int) -> tuple[list[dict], list[dict]]:

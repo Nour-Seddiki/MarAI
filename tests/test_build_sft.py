@@ -100,6 +100,29 @@ class SelectorTest(unittest.TestCase):
         self.assertIsNone(sel.accept("No tag", "plain"))
         self.assertEqual(dict(sel.rejects), {"duplicate": 1, "in_eval": 1, "too_long": 1, "bad_prompt": 1})
 
+    def test_multiturn_chat(self):
+        sel = Selector(FakeTok(), max_len=1000, banned={prompt_key("banned follow-up")})
+        hist = [{"role": "user", "content": "Hi, what is tea?"}, {"role": "assistant", "content": "A drink."},
+                {"role": "user", "content": "And oolong?"}]
+        r = sel.accept("And oolong?", "<think>explain oolong</think>\nA partly oxidized tea.", hist)
+        self.assertIsNotNone(r)
+        self.assertIn("<|im_start|>user\nHi, what is tea?<|im_end|>", r["prompt"])
+        self.assertIn("<|im_start|>assistant\nA drink.<|im_end|>", r["prompt"])
+        self.assertTrue(r["prompt"].endswith("<|im_start|>assistant\n<think>"))
+        # the same last question in a different conversation is not a duplicate
+        hist2 = [{"role": "user", "content": "Coffee?"}, {"role": "assistant", "content": "Also a drink."},
+                 {"role": "user", "content": "And oolong?"}]
+        self.assertIsNotNone(sel.accept("And oolong?", "<think>p</think>\nTea.", hist2))
+        self.assertIsNone(sel.accept("And oolong?", "<think>p</think>\nTea.", hist2))  # exact repeat
+        # the eval ban applies to the last user message
+        hist3 = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"},
+                 {"role": "user", "content": "banned follow-up"}]
+        self.assertIsNone(sel.accept("banned follow-up", "<think>p</think>\nz", hist3))
+        # an earlier assistant turn with <think> can't go into a prompt
+        bad = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "<think>no</think> b"},
+               {"role": "user", "content": "c"}]
+        self.assertIsNone(sel.accept("c", "<think>p</think>\nd", bad))
+
     def test_take_stops_at_k_and_skips_unmade(self):
         sel = Selector(FakeTok(), max_len=1000, banned=set())
         cands = iter([{"question": f"q{i}", "completion": "<think>r</think>\nc"} for i in range(10)])

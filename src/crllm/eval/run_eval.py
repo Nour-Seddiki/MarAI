@@ -83,6 +83,8 @@ def main(argv: list[str] | None = None) -> dict:
     ap.add_argument("--ckpt", default="base", help="base | stage1 | stage2 | final | path")
     ap.add_argument("--suites", default=None, help="comma-separated subset (default: eval.suites)")
     ap.add_argument("--limit", type=int, default=None, help="first N prompts per suite (smoke runs)")
+    ap.add_argument("--quick", action="store_true",
+                    help="first 100 prompts of every suite (~45 min instead of ~3.5 h); report <name>_quick")
     ap.add_argument("--name", default=None, help="report name (default: the checkpoint label)")
     ap.add_argument("--skip-judge", action="store_true", help="score only format and gsm8k")
     ap.add_argument("--fresh", action="store_true", help="ignore a <name>.partial.jsonl from a stopped run")
@@ -96,7 +98,9 @@ def main(argv: list[str] | None = None) -> dict:
     cfg = config_from_args(args)
     applied = apply_runtime(cfg.runtime)
     label, model_path = resolve_ckpt(cfg, args.ckpt)
-    name = args.name or label
+    if args.quick:
+        args.limit = args.limit or 100
+    name = args.name or (f"{label}_quick" if args.quick else label)
     suites = args.suites.split(",") if args.suites else list(cfg.eval.suites)
     unknown = set(suites) - set(SUITES)
     if unknown:

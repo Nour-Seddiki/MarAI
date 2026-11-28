@@ -72,6 +72,7 @@ class Stage1MixCfg:
     mot_code: float = 0.10   # real R1 code traces that fit (few at 2,048, none at 1,024)
     omi_math: float = 0.25   # OpenMathInstruct-2 short solutions
     oci_code: float = 0.30   # OpenCodeInstruct verified code + teacher-written plan
+    chat: float = 0.0        # smol-smoltalk general chat (some multi-turn) + teacher-written plan
 
 
 @dataclass
@@ -85,7 +86,11 @@ class Stage4MixCfg:
 @dataclass
 class DataCfg:
     stage1_mix: Stage1MixCfg = field(default_factory=Stage1MixCfg)
+    stage1_file: str = "sft_think.jsonl"     # under paths.data_dir
+    mot_max_tokens: int | None = None        # cap on R1 traces (None = train.max_seq_len); lower = shorter thinking
+    chat_multiturn_frac: float = 0.2         # share of chat examples that are 2-3 turn conversations
     stage4_mix: Stage4MixCfg = field(default_factory=Stage4MixCfg)
+    stage4_file: str = "rl_prompts.jsonl"    # under paths.data_dir
     stage4_prompts: int = 1000
     teacher_max_tokens: int = 256
     stage1_examples: int = 200
@@ -290,17 +295,33 @@ def _read_yaml(path: Path) -> dict:
     return data
 
 
+def _overlay_path(overlay: str | Path) -> Path:
+    p = Path(overlay)
+    if p.suffix not in (".yaml", ".yml"):
+        p = CONFIG_DIR / f"{overlay}.yaml"
+    elif not p.is_absolute() and not p.exists():
+        p = PROJECT_ROOT / p
+    return p
+
+
+def _read_overlay(p: Path, seen: tuple[Path, ...] = ()) -> dict:
+    """An overlay with `extends: <other overlay>` is merged on top of that overlay (recursively)."""
+    if p in seen:
+        raise ValueError(f"config extends cycle: {' -> '.join(x.stem for x in (*seen, p))}")
+    data = _read_yaml(p)
+    parent = data.pop("extends", None)
+    if parent is None:
+        return data
+    return deep_merge(_read_overlay(_overlay_path(parent), (*seen, p)), data)
+
+
 def load_config(overlay: str | Path | None = None, overrides: list[str] | None = None) -> Config:
-    """base.yaml <- overlay (name like 'debug' or a path) <- 'a.b=c' overrides."""
+    """base.yaml <- overlay (name like 'debug' or a path; may `extends:` another) <- 'a.b=c' overrides."""
     merged = _read_yaml(CONFIG_DIR / "base.yaml")
     name = "base"
     if overlay is not None:
-        p = Path(overlay)
-        if p.suffix not in (".yaml", ".yml"):
-            p = CONFIG_DIR / f"{overlay}.yaml"
-        elif not p.is_absolute() and not p.exists():
-            p = PROJECT_ROOT / p
-        merged = deep_merge(merged, _read_yaml(p))
+        p = _overlay_path(overlay)
+        merged = deep_merge(merged, _read_overlay(p))
         name = p.stem
     for item in overrides or []:
         merged = deep_merge(merged, parse_override(item))
