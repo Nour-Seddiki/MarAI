@@ -25,6 +25,92 @@ Each stage ends with a LoRA merge into a bf16 checkpoint and an eval run. The ne
 | M7 Full run on rented GPU | — | |
 | M8 Report, GGUF export | — | |
 
+## Model schemas
+
+### Pipeline
+
+Solid arrows are built and trained. Dashed ones are planned (Stages 2–3).
+
+```mermaid
+flowchart LR
+    B["Qwen3-0.6B-Base"] --> S1["Stage 1: SFT<br/>math + code + chat thinking"]
+    S1 --> S1M[("ckpt/stage1-merged")]
+    S1M --> S4["Stage 4: GRPO<br/>correctness + format rewards"]
+    S4 --> F[("ckpt/final")]
+    S1M -.-> S2["Stage 2: constitutional SFT<br/>critique → revise"]
+    S2 -.-> S2M[("ckpt/stage2-merged")]
+    S2M -.-> S3["Stage 3: reward model<br/>judge-ranked pairs"]
+    S3 -.-> RM[("ckpt/rm")]
+    S2M -.-> S4
+    RM -.->|"constitutional reward"| S4
+```
+
+### Fine-tuned model (Stage 1 SFT)
+
+```mermaid
+flowchart TB
+    subgraph DATA["Training data — data/build_sft.py"]
+        D1["Mixture-of-Thoughts<br/>real R1 math traces"]
+        D2["OpenMathInstruct-2<br/>step-by-step solutions"]
+        D3["OpenCodeInstruct<br/>test-verified code + plan by qwen3.5:9b"]
+        D4["smol-smoltalk chat (v2)<br/>reply + plan by qwen3.5:9b"]
+    end
+    DATA --> W["format.wrap() · drop eval questions · ≤ 1,024 tokens"]
+    W --> P["prompt<br/>system + user + assistant + #60;think#62; (prefill)"]
+    W --> T["target<br/>reasoning #60;/think#62; answer #60;|im_end|#62;"]
+    subgraph M["Qwen3-0.6B-Base — 4-bit NF4, frozen"]
+        E["token embeddings<br/>+ 4 trainable rows: #60;|im_start|#62; #60;|im_end|#62; #60;think#62; #60;/think#62;"]
+        L["28 decoder layers<br/>+ LoRA r16 on every linear layer"]
+        H["LM head, tied to the embeddings"]
+        E --> L --> H
+    end
+    P --> E
+    H --> LOSS["cross-entropy on target tokens only<br/>(prompt tokens masked)"]
+    T --> LOSS
+    LOSS -->|"2 epochs, lr 2e-4, batch 16"| M
+    M --> MERGE["merge LoRA + token rows into bf16<br/>ckpt/stage1-merged"]
+```
+
+### GRPO model (Stage 4)
+
+```mermaid
+flowchart TB
+    Q["prompt from data/rl_prompts.jsonl<br/>45% math · 35% code · 20% chat"] --> POL
+    subgraph POL["policy: stage1-merged (4-bit) + new LoRA r16"]
+        G["sample 4 completions<br/>T = 0.9, ≤ 512 tokens"]
+    end
+    G --> RC["correctness reward<br/>math: answer = gold → 1 · code: share of asserts passed · chat: none"]
+    G --> RF["format reward<br/>1 if one closed #60;/think#62;, an answer, and it ended on #60;|im_end|#62;"]
+    RC -->|"× 0.7"| R["reward per completion"]
+    RF -->|"× 0.3"| R
+    R --> A["advantage = (reward − group mean) ÷ group std"]
+    REF["reference model<br/>same weights, LoRA off = Stage 1"] --> KL["KL penalty, β = 0.02"]
+    G --> KL
+    A --> U["policy-gradient update<br/>LoRA only, lr 2e-5"]
+    KL --> U
+    U -->|"100 steps × 4 prompts"| POL
+    U --> OUT["merge → ckpt/final"]
+```
+
+### Reward model (Stage 3, planned)
+
+Not built yet. This is the design from the build plan; once it exists, it adds a third, constitutional reward to the GRPO loop above.
+
+```mermaid
+flowchart TB
+    P["prompt"] --> S["Stage 2 model<br/>sample K = 4 replies, T = 0.9"]
+    S --> J["judge qwen3.5:9b ranks A–D<br/>under one constitution principle<br/>(order shuffled to avoid position bias)"]
+    J --> PR["all 6 pairs per prompt<br/>(chosen, rejected, rank_gap)"]
+    PR --> SPLIT["train / held-out split by prompt"]
+    SPLIT --> RM
+    subgraph RM["reward model: Qwen3-0.6B-Base + LoRA"]
+        BB["decoder layers"] --> HEAD["scalar head (num_labels = 1)"]
+    end
+    HEAD --> BT["Bradley–Terry loss<br/>−log σ(r_chosen − r_rejected − margin)<br/>margin = rank_gap"]
+    BT --> RM
+    HEAD --> USE["score → sigmoid → constitutional reward<br/>GRPO weights become [correctness, format, constitutional]"]
+```
+
 ## Finding: Qwen3-Base never trained its format tokens
 
 The original plan assumed `<think>` / `</think>` are usable as-is in Qwen3-Base. They are not. In **Qwen3-0.6B-Base**, every added special token except `<|endoftext|>` (ids 151644–151668) has an embedding row that is bit-identical to the never-trained padding rows. That includes `<|im_start|>`, `<|im_end|>`, `<think>` and `</think>`. The embeddings are tied, so these four tokens also share one output row and **always get the same logit**: the model can't prefer `</think>` over `<|im_end|>`. LoRA on linear layers can't fix that.
