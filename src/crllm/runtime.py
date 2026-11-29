@@ -81,7 +81,7 @@ def cap_cuda_memory(fraction: float) -> bool:
     """Cap the CUDA caching allocator so it releases cache instead of spilling into shared RAM."""
     import torch
 
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_available() or torch.cuda.device_count() == 0:  # e.g. CUDA_VISIBLE_DEVICES=""
         return False
     torch.cuda.set_per_process_memory_fraction(fraction)
     total = torch.cuda.get_device_properties(0).total_memory / 2**30

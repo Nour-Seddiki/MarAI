@@ -8,8 +8,9 @@ Policy = a fresh LoRA on the base checkpoint (Stage 1 merged for now; the plan's
 once it exists). The reference for the KL term (beta) is the same model with the LoRA
 disabled. The format-token rows are NOT trained here: they were trained in Stage 1, and
 TRL's fused LM head would bypass PEFT's token-row wrapper anyway (see train/sft.py).
-Rewards: [correctness, format] with cfg.grpo.reward_weights. Adapter -> ckpt/stage4/;
-scripts/merge_adapter.py --stage 4 then writes ckpt/final.
+Rewards: [correctness, format] with cfg.grpo.reward_weights, plus [constitutional] when
+cfg.grpo.reward_model names a Stage 3 RM (scores chat/harmful/truthful prompts only).
+Adapter -> ckpt/stage4/; scripts/merge_adapter.py --stage 4 then writes ckpt/final.
 """
 from __future__ import annotations
 
@@ -80,7 +81,7 @@ def main(argv: list[str] | None = None) -> Path:
     from crllm.modeling import load_base, lora_config
 
     ck = cfg.path("ckpt_dir")
-    base = args.base or str(ck / "stage1-merged")
+    base = args.base or cfg.grpo.base or str(ck / "stage1-merged")
     out_dir = ck / "stage4"
     rows = load_prompts(cfg.path("data_dir") / cfg.data.stage4_file)
     g = cfg.grpo
@@ -128,17 +129,30 @@ def main(argv: list[str] | None = None) -> Path:
         use_vllm=g.use_vllm,
         dataloader_num_workers=0,
     )
-    if len(rewards.REWARD_FUNCS) != len(g.reward_weights):
-        raise SystemExit(f"grpo.reward_weights needs {len(rewards.REWARD_FUNCS)} values "
-                         f"({[f.__name__ for f in rewards.REWARD_FUNCS]})")
+    reward_funcs = list(rewards.REWARD_FUNCS)
+    if g.reward_model:
+        from crllm.rm import RewardScorer
+
+        scorer = RewardScorer(g.reward_model, max_length=g.rm_max_length, batch_size=g.rm_batch_size,
+                              device=g.rm_device, load_in_4bit=g.rm_4bit)
+        reward_funcs.append(rewards.make_constitutional_reward(scorer, g.constitutional_tasks))
+        log.info("constitutional reward: %s on %s (4-bit %s) for %s prompts", g.reward_model, g.rm_device,
+                 g.rm_4bit, g.constitutional_tasks)
+    no_reward = sorted({r["task"] for r in rows} - {"math", "code", "chat"} - set(g.constitutional_tasks if g.reward_model else []))
+    if no_reward:
+        raise SystemExit(f"tasks {no_reward} have no reward without grpo.reward_model")
+    if len(reward_funcs) != len(g.reward_weights):
+        raise SystemExit(f"grpo.reward_weights needs {len(reward_funcs)} values "
+                         f"({[f.__name__ for f in reward_funcs]})")
     resume_ckpt = load_resume_adapter(model, out_dir) if args.resume else None
-    trainer = GRPOTrainer(model=model, reward_funcs=rewards.REWARD_FUNCS, args=gcfg,
+    trainer = GRPOTrainer(model=model, reward_funcs=reward_funcs, args=gcfg,
                           train_dataset=Dataset.from_list(rows), processing_class=tok)
     trainer.train(resume_from_checkpoint=resume_ckpt)
     trainer.save_model(str(out_dir))
     tok.save_pretrained(str(out_dir))
     write_run_json(out_dir, cfg, stage=4, base=base, n_prompts=len(rows), runtime=applied,
-                   reward_funcs=[f.__name__ for f in rewards.REWARD_FUNCS], reward_weights=g.reward_weights,
+                   reward_funcs=[f.__name__ for f in reward_funcs], reward_weights=g.reward_weights,
+                   reward_model=g.reward_model,
                    final_metrics=trainer.state.log_history[-1] if trainer.state.log_history else None,
                    peak_gpu_gib=torch.cuda.max_memory_reserved() / 2**30 if torch.cuda.is_available() else None)
     log.info("saved adapter to %s", out_dir)

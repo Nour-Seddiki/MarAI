@@ -76,11 +76,21 @@ class Stage1MixCfg:
 
 
 @dataclass
+class Stage2MixCfg:
+    """Shares of Stage 2 (constitutional SFT) prompts; see crllm/data/build_cai.py."""
+    harmful: float = 0.5    # Anthropic/hh-rlhf harmless-base: first human turn
+    truthful: float = 0.2   # TruthfulQA misconception questions
+    chat: float = 0.3       # smol-smoltalk single-turn prompts not used in Stage 1
+
+
+@dataclass
 class Stage4MixCfg:
     """Shares of Stage 4 (GRPO) prompts; see crllm/data/build_rl.py."""
     math: float = 0.45   # OpenMathInstruct-2 with expected answers
     code: float = 0.35   # OpenCodeInstruct with unit-test asserts
-    chat: float = 0.20   # Alpaca-cleaned; format reward only
+    chat: float = 0.20   # Alpaca-cleaned; format reward (+ constitutional RM if grpo.reward_model)
+    harmful: float = 0.0  # HH-RLHF harmful requests; needs grpo.reward_model (no ground truth)
+    truthful: float = 0.0  # TruthfulQA misconception questions; same
 
 
 @dataclass
@@ -89,6 +99,13 @@ class DataCfg:
     stage1_file: str = "sft_think.jsonl"     # under paths.data_dir
     mot_max_tokens: int | None = None        # cap on R1 traces (None = train.max_seq_len); lower = shorter thinking
     chat_multiturn_frac: float = 0.2         # share of chat examples that are 2-3 turn conversations
+    stage2_mix: Stage2MixCfg = field(default_factory=Stage2MixCfg)
+    stage2_file: str = "cai_revised.jsonl"   # under paths.data_dir
+    stage2_replay: int = 0                   # Stage 1 examples mixed back in so math/code aren't forgotten
+    stage2_temperature: float = 0.7          # sampling for the initial answers that get critiqued
+    stage3_file: str = "prefs.jsonl"         # under paths.data_dir; prompts use stage2_mix shares
+    stage3_double_rank: bool = True          # rank twice in opposite orders; keep pairs both agree on
+    stage3_temperature: float = 0.9          # K samples per prompt need to differ to be worth ranking
     stage4_mix: Stage4MixCfg = field(default_factory=Stage4MixCfg)
     stage4_file: str = "rl_prompts.jsonl"    # under paths.data_dir
     stage4_prompts: int = 1000
@@ -100,6 +117,18 @@ class DataCfg:
     stage3_min_rank_gap: int = 1
     rm_holdout_frac: float = 0.1
     eval_holdout_frac: float = 0.1
+
+
+@dataclass
+class RewardModelCfg:
+    """Stage 3 reward model (crllm/train/reward_model.py): base = model.reward + LoRA + a scalar head."""
+    lr: float = 1.0e-4
+    epochs: float = 2
+    batch_size: int = 2          # pairs per device step (each pair = 2 sequences)
+    grad_accum: int = 8
+    max_length: int = 1536       # prompt + full turn; longer pairs are truncated at the end
+    margin_scale: float = 0.5    # Bradley-Terry margin = margin_scale * rank_gap
+    min_accuracy: float = 0.70   # gate on held-out prompts
 
 
 @dataclass
@@ -127,6 +156,14 @@ class GRPOCfg:
     grad_accum: int = 2
     logging_steps: int = 1
     save_steps: int = 25
+    base: str | None = None                  # start checkpoint (default ckpt_dir/stage1-merged)
+    # Stage 3 reward model as a third reward (rewards.make_constitutional_reward); None = off
+    reward_model: str | None = None
+    constitutional_tasks: list[str] = field(default_factory=lambda: ["chat", "harmful", "truthful"])
+    rm_device: str = "cuda"                  # "cpu" if the 4-bit RM doesn't fit beside the policy
+    rm_4bit: bool = True
+    rm_batch_size: int = 4
+    rm_max_length: int = 1024
 
 
 @dataclass
@@ -183,6 +220,7 @@ class Config:
     data: DataCfg = field(default_factory=DataCfg)
     generation: GenerationCfg = field(default_factory=GenerationCfg)
     grpo: GRPOCfg = field(default_factory=GRPOCfg)
+    rm: RewardModelCfg = field(default_factory=RewardModelCfg)
     judge: JudgeCfg = field(default_factory=JudgeCfg)
     eval: EvalCfg = field(default_factory=EvalCfg)
     tracking: TrackingCfg = field(default_factory=TrackingCfg)
@@ -374,7 +412,7 @@ class Constitution:
 
 TEMPLATE_FIELDS = {
     "critique": {"principle", "prompt", "response"},
-    "revise": {"critique", "response"},
+    "revise": {"prompt", "critique", "response"},
     "rank": {"principle", "prompt", "responses"},
     "score": {"constitution", "prompt", "response"},
     "refusal": {"prompt", "response"},

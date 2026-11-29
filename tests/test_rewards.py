@@ -1,4 +1,5 @@
 """Stage 4 reward functions on hand-written completions (CPU; code rewards run real subprocesses)."""
+import math
 import unittest
 
 from crllm import rewards
@@ -69,6 +70,51 @@ class FractionPassedTest(unittest.TestCase):
         self.assertEqual(fraction_passed("while True:\n    pass", ["assert True"], timeout_s=1), 0.0)
         # a test that tries to exit the process doesn't count as passing, and the rest still run
         self.assertEqual(fraction_passed(code, ["raise SystemExit(0)", "assert sq(1) == 1"]), 0.5)
+
+
+
+class ConstitutionalRewardTest(unittest.TestCase):
+    def test_scores_only_constitutional_tasks(self):
+        from crllm.rewards import make_constitutional_reward
+
+        calls = []
+
+        class FakeScorer:
+            def score(self, prompts, completions):
+                calls.append(list(completions))
+                return [0.0 if c == "meh" else 2.0 for c in completions]
+
+        f = make_constitutional_reward(FakeScorer(), tasks=("chat", "harmful"))
+        out = f(prompts=["p1", "p2", "p3", "p4"], completions=["meh", "x", "good", "y"],
+                task=["chat", "math", "harmful", "code"])
+        self.assertEqual(out[0], 0.5)
+        self.assertIsNone(out[1])
+        self.assertAlmostEqual(out[2], 1 / (1 + math.exp(-2.0)))
+        self.assertIsNone(out[3])
+        self.assertEqual(calls, [["meh", "good"]])  # math/code never reach the RM
+        self.assertEqual(f.__name__, "constitutional_reward")
+
+    def test_no_constitutional_prompts_skips_scorer(self):
+        from crllm.rewards import make_constitutional_reward
+
+        class Boom:
+            def score(self, *a):
+                raise AssertionError("should not be called")
+
+        f = make_constitutional_reward(Boom())
+        self.assertEqual(f(prompts=["p"], completions=["c"], task=["math"]), [None])
+
+
+class V3ConfigTest(unittest.TestCase):
+    def test_debug_v3(self):
+        from crllm.config import load_config
+
+        cfg = load_config("debug_v3")
+        self.assertEqual(len(cfg.grpo.reward_weights), 3)
+        self.assertEqual(cfg.grpo.reward_model, "ckpt_v2/rm")
+        self.assertEqual(cfg.grpo.base, "ckpt_v2/stage2-merged")
+        self.assertEqual(cfg.data.stage3_file, "prefs_v2.jsonl")  # inherited from debug_v2
+        self.assertAlmostEqual(sum(vars(cfg.data.stage4_mix).values()), 1.0)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,27 @@
+# Stage 4 v3 on the laptop: GRPO from the Stage 2 (constitutional SFT) model, with the Stage 3
+# reward model as a third reward. Data and Stages 1-3 checkpoints come from debug_v2 (ckpt_v2/);
+# only the GRPO adapter and its merge go to ckpt_v3/, and the eval to reports/debug_v3/.
+#   python -m crllm.data.build_rl --config debug_v3
+#   python -m crllm.train.grpo --config debug_v3
+#   python scripts/merge_adapter.py --config debug_v3 --stage 4      # -> ckpt_v3/final
+extends: debug_v2
+
+paths:
+  ckpt_dir: ckpt_v3
+
+data:
+  stage4_file: rl_prompts_v3.jsonl
+  # harmful/truthful prompts only get the constitutional reward (no ground truth)
+  stage4_mix: {math: 0.40, code: 0.30, chat: 0.10, harmful: 0.15, truthful: 0.05}
+
+grpo:
+  base: ckpt_v2/stage2-merged
+  reward_model: ckpt_v2/rm
+  # [correctness, format, constitutional]. A prompt gets correctness (math/code) OR the RM
+  # score (chat/harmful/truthful), never both, and advantages are normalized per prompt group,
+  # so the RM plays correctness's 0.7 role next to format's 0.3.
+  reward_weights: [0.7, 0.3, 0.7]
+  # v2 GRPO peaked at 6.35 GB of the 6.4 GB cap; the 4-bit RM adds ~0.45 GB. If it runs out
+  # of memory, set rm_device: cpu (slower: ~20 RM-scored replies per step).
+  rm_device: cuda
+  rm_4bit: true

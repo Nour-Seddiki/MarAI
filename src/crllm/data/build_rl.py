@@ -6,9 +6,13 @@ Mix (data.stage4_mix):
   code  nvidia/OpenCodeInstruct tasks with their unit-test asserts; kept only if the
         reference solution passes 100% of its own asserts through our runner
   chat  Alpaca-cleaned instructions (no input field); no ground truth, format reward only
+        (+ the constitutional RM when grpo.reward_model is set)
+  harmful / truthful  HH-RLHF harmful requests and TruthfulQA questions (the Stage 2 sources);
+        only the constitutional RM scores them, so they need grpo.reward_model
 
-Questions in data/eval/ or in the Stage 1 SFT set are excluded (format.prompt_key), and so
-are prompts longer than grpo.max_prompt_length tokens. Uses the shards Stage 1 downloaded.
+Questions in data/eval/, the Stage 1 SFT set, or the Stage 2/3 data are excluded
+(format.prompt_key), and so are prompts longer than grpo.max_prompt_length tokens.
+Uses the shards Stage 1 and Stage 2 downloaded.
 
     python -m crllm.data.build_rl --config debug
 """
@@ -25,9 +29,11 @@ from dataclasses import asdict
 import pyarrow.parquet as pq
 
 from crllm.config import add_config_args, config_from_args, write_run_json
+from crllm.data.build_cai import SOURCES as CAI_SOURCES
+from crllm.data.build_cai import harmful_items, stage_keys, truthful_items
 from crllm.data.build_sft import SOURCES as SFT_SOURCES
-from crllm.data.build_sft import eval_keys, targets
-from crllm.data.download import fetch_shards
+from crllm.data.build_sft import targets
+from crllm.data.download import fetch, fetch_shards
 from crllm.eval.execute import fraction_passed
 from crllm.format import build_prompt, extract_code, prompt_key
 
@@ -85,10 +91,7 @@ def main(argv: list[str] | None = None):
     n = args.n or cfg.data.stage4_prompts
     want = targets(asdict(cfg.data.stage4_mix), n)
     tok = AutoTokenizer.from_pretrained(cfg.model.policy)
-    banned = eval_keys(data_dir)
-    sft = data_dir / cfg.data.stage1_file
-    if sft.exists():
-        banned |= {json.loads(line)["key"] for line in sft.open(encoding="utf-8")}
+    banned = stage_keys(data_dir, cfg, include_stage3=True)  # eval + Stage 1 + Stage 2 + Stage 3
     raw = data_dir / "raw" / "stage1"
     omi = fetch_shards(*SFT_SOURCES["omi_math"][:3], raw, 1)[0]
     oci = fetch_shards(*SFT_SOURCES["oci_code"][:3], raw, 1)[0]
@@ -122,6 +125,14 @@ def main(argv: list[str] | None = None):
 
     rows = take(math_items(omi, rng), want.get("math", 0))
     rows += take(chat_items(alpaca, rng), want.get("chat", 0))
+    if want.get("harmful") or want.get("truthful"):
+        raw2 = data_dir / "raw" / "stage2"
+        p2 = {kind: fetch(url, raw2 / name) for kind, (url, name) in CAI_SOURCES.items()}
+        for kind, items in (("harmful", harmful_items), ("truthful", truthful_items)):
+            stream = ({"question": it["question"], "task": kind, "answer": None, "tests": [], "test_imports": [],
+                       "source": {"harmful": "hh_harmless", "truthful": "truthfulqa"}[kind]}
+                      for it in items(p2[kind], random.Random(cfg.seed + 9)))
+            rows += take(stream, want.get(kind, 0))
 
     # code: verify the asserts against the reference solution; keep only tasks it fully passes
     need, code_rows, pool = want.get("code", 0), [], code_items(oci, rng)

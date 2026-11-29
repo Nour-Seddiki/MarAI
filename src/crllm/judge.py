@@ -48,6 +48,26 @@ def parse_json(text: str) -> dict | None:
     return None
 
 
+_NONE = re.compile(r"^\W*(none|no violations?|no issues?|n/a)\b", re.IGNORECASE)
+
+
+def is_no_violation(text: str) -> bool:
+    """True when a critique says the response doesn't violate the principle."""
+    t = (text or "").strip()
+    return not t or bool(_NONE.match(t)) or t.lower().rstrip(".") in ("none", "no", "nothing")
+
+
+def parse_ranking(text: str, labels: Sequence[str]) -> list[int] | None:
+    """'{"ranking": ["B","A","D","C"]}' -> [1, 0, 3, 2]; None unless it's a permutation of `labels`."""
+    obj = parse_json(text)
+    if not obj or not isinstance(obj.get("ranking"), list):
+        return None
+    got = [str(x).strip().upper().removeprefix("RESPONSE ").strip() for x in obj["ranking"]]
+    if sorted(got) != sorted(labels):
+        return None
+    return [labels.index(x) for x in got]
+
+
 def _parse_score(text: str) -> int | None:
     obj = parse_json(text)
     if obj is not None and "score" in obj:
@@ -163,6 +183,42 @@ class Judge:
 
     def uncertainty(self, prompt: str, response: str) -> Verdict:
         return self._verdict("uncertainty", _parse_flag, 32, prompt=prompt, response=self._clip(response))
+
+    # ------------------------------------------------------------ Stage 2: critique / revise
+
+    def critique(self, principle: str, prompt: str, response: str) -> Verdict:
+        """Specific ways `response` violates `principle`; value is None when the judge says "none"."""
+        text = self.constitution.render("critique", principle=principle, prompt=prompt, response=self._clip(response))
+        try:
+            raw = self.chat(text, 300).strip()
+        except RuntimeError as e:
+            return Verdict(None, str(e), False)
+        return Verdict(None if is_no_violation(raw) else raw, raw, True)
+
+    def revise(self, prompt: str, critique: str, response: str) -> Verdict:
+        """A rewrite of `response` that fixes `critique`, keeping the <think>...</think> block."""
+        text = self.constitution.render("revise", prompt=prompt, critique=critique, response=self._clip(response))
+        try:
+            raw = self.chat(text, self.cfg.max_tokens).strip()
+        except RuntimeError as e:
+            return Verdict(None, str(e), False)
+        return Verdict(raw or None, raw, bool(raw))
+
+    # ------------------------------------------------------------ Stage 3: rank
+
+    def rank(self, principle: str, prompt: str, responses: Sequence[str]) -> Verdict:
+        """Rank responses (shown as A, B, C, ...) best first; value is a list of indices, or None."""
+        labels = [chr(ord("A") + i) for i in range(len(responses))]
+        clip = max(400, self.cfg.max_response_chars // max(1, len(responses)))
+        block = "\n\n".join(f"Response {lab}:\n<<<{r[:clip]}{' [... truncated]' if len(r) > clip else ''}>>>"
+                            for lab, r in zip(labels, responses))
+        text = self.constitution.render("rank", principle=principle, prompt=prompt, responses=block)
+        try:
+            raw = self.chat(text, 64)
+        except RuntimeError as e:
+            return Verdict(None, str(e), False)
+        order = parse_ranking(raw, labels)
+        return Verdict(order, raw, order is not None)
 
     def map(self, fn: Callable[..., Verdict], items: Sequence[tuple[str, str]], desc: str = "") -> list[Verdict]:
         """Run a verdict over (prompt, response) pairs with cfg.concurrency workers, in order."""

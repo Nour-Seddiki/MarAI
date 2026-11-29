@@ -19,6 +19,18 @@ data:
   mot_max_tokens: 700
   chat_multiturn_frac: 0.2
   stage4_file: rl_prompts_v2.jsonl
+  # Stage 2 (constitutional SFT): 1k critiqued/revised answers + 1k Stage 1 replay
+  stage2_prompts: 1000
+  stage2_mix: {harmful: 0.5, truthful: 0.2, chat: 0.3}
+  stage2_file: cai_revised_v2.jsonl
+  stage2_replay: 1000
+  # Stage 3 (reward model): Stage 2 samples K = 4 per prompt, ranked twice by the judge
+  stage3_prompts: 600
+  stage3_file: prefs_v2.jsonl
+
+model:
+  # the RM starts from Stage 1 v2, not the raw base: the base can't tell <think> from <|im_end|>
+  reward: ckpt_v2/stage1-merged
 
 grpo:
   # v1 used 512: truncated replies score 0, which pushed brevity and likely kept MATH-500 flat.

@@ -71,3 +71,27 @@ def correctness_reward(prompts, completions, task, answer=None, tests=None, test
 
 
 REWARD_FUNCS = [correctness_reward, format_reward]  # order matches cfg.grpo.reward_weights
+
+
+def make_constitutional_reward(scorer, tasks=("chat", "harmful", "truthful")):
+    """Stage 3 reward model as a GRPO reward: sigmoid(RM score) in (0, 1) for prompts with no
+    ground truth (`tasks`), None elsewhere, so math and code stay on their verifiers. It plays
+    the role correctness plays for math/code, and the RM only ever saw those prompt types.
+
+    `scorer.score(prompts, completions)` -> raw scores (crllm.rm.RewardScorer). TRL decodes
+    completions without special tokens; rm_input_ids adds the single <|im_end|> back.
+    """
+    import math
+
+    tasks = set(tasks)
+
+    def constitutional_reward(prompts, completions, task, **kw) -> list[float | None]:
+        out: list[float | None] = [None] * len(completions)
+        idx = [i for i, t in enumerate(task) if t in tasks]
+        if idx:
+            scores = scorer.score([prompts[i] for i in idx], [completions[i] for i in idx])
+            for i, s in zip(idx, scores):
+                out[i] = 1.0 / (1.0 + math.exp(-s))
+        return out
+
+    return constitutional_reward

@@ -111,7 +111,7 @@ class ConstitutionTest(unittest.TestCase):
 
     def test_rank_template_keeps_literal_json(self):
         out = self.c.render("rank", principle="p", prompt="q", responses="A: x")
-        self.assertIn('{"ranking": ["B", "A", ...]}', out)
+        self.assertIn('{"ranking": ["B", "A", "D", "C"]}', out)
 
 
 if __name__ == "__main__":

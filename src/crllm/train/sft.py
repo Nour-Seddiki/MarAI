@@ -25,7 +25,7 @@ log = logging.getLogger("crllm.sft")
 
 def stage_paths(cfg, stage: int) -> tuple[str, Path, Path]:
     """(base model, data file, adapter output dir) for a stage."""
-    data_file = cfg.data.stage1_file if stage == 1 else "cai_revised.jsonl"
+    data_file = cfg.data.stage1_file if stage == 1 else cfg.data.stage2_file
     base = cfg.model.policy if stage == 1 else str(cfg.path("ckpt_dir") / f"stage{stage - 1}-merged")
     return base, cfg.path("data_dir") / data_file, cfg.path("ckpt_dir") / f"stage{stage}"
 
