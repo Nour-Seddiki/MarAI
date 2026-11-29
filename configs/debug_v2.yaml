@@ -19,3 +19,12 @@ data:
   mot_max_tokens: 700
   chat_multiturn_frac: 0.2
   stage4_file: rl_prompts_v2.jsonl
+
+grpo:
+  # v1 used 512: truncated replies score 0, which pushed brevity and likely kept MATH-500 flat.
+  # v2 replies are short already (244-438 tokens on average), so only long MATH reasoning uses the room.
+  max_completion_length: 768
+  # 8 x 768-token sequences per backward ran out of memory at the 6.35 GB cap; 4 x 4
+  # keeps the same update (4 prompts x 4 replies) with half the activation memory.
+  batch_size: 4
+  grad_accum: 4

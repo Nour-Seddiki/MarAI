@@ -21,6 +21,7 @@ Each stage ends with a LoRA merge into a bf16 checkpoint and an eval run. The ne
 | M2 Eval harness + baseline | done | 7 suites, local 9B judge, resumable runs (below) |
 | M3 Stage 1 (debug) | done | math + code `<think>` SFT, `<think>` prefill (below) |
 | M6 Stage 4 (debug) | done | GRPO on correctness + format, straight from Stage 1: format 50% → 70%, MBPP ×2 (below) |
+| v2 data fix (debug) | done | chat + concise math + code plans, 6k: **format 96%, MBPP 48%** with no RL; best model (below) |
 | M4–M5 Judge + Stages 2–3 (debug) | — | constitutional SFT and reward model |
 | M7 Full run on rented GPU | — | |
 | M8 Report, GGUF export | — | |
@@ -208,11 +209,57 @@ Where Stage 1 fell short of the format gate, before Stage 4:
 - **Code skips `</think>`.** Only 18–25% of MBPP replies are well-formed: the model writes reasoning and code inside the thinking block and ends the turn, or writes `</think>` more than once.
 - **Math works:** 76–85% well-formed on GSM8K and MATH-500 prompts.
 
+## v2: fixing the data (best model)
+
+v1's problems all traced back to the Stage 1 data: no chat examples, long rambling R1 traces ("Okay… Hmm… Wait…") that the 0.6B copied, and too few code examples with a clear *plan → `</think>` → code* shape. v2 changes only the data and keeps the same model, trainer and settings. It's in [`configs/debug_v2.yaml`](configs/debug_v2.yaml), which `extends: debug` with its own `ckpt_v2/`, data files and `reports/debug_v2/`, so v1 stays intact.
+
+```bash
+python -m crllm.data.build_sft --config debug_v2          # -> data/sft_think_v2.jsonl
+python -m crllm.train.sft --config debug_v2 --stage 1
+python scripts/merge_adapter.py --config debug_v2 --stage 1    # -> ckpt_v2/stage1-merged
+python -m crllm.eval.run_eval --config debug_v2 --ckpt stage1 --quick
+```
+
+| Source | v1 (2k) | **v2 (6k)** | why |
+|---|---|---|---|
+| Mixture-of-Thoughts R1 math | 676 (≤ 1,024 tokens) | **123** (≤ 700 tokens only) | the long R1 style is what the 0.6B loops on |
+| OpenMathInstruct-2 | 500 | **2,100** | the same math skill in a short, clean style |
+| OpenCodeInstruct + 9B plan | 777 | **2,277** | plan → `</think>` → code, the weakest format case |
+| [smol-smoltalk](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk) chat + 9B plan | 0 | **1,500** (~20% 2–3 turn) | v1 had no chat, so chat never stopped thinking |
+
+Mean example length dropped from 621 to 476 tokens. Training took 2 h 11 min (744 steps); val loss went 0.653 → 0.591 and kept improving well into epoch 2, unlike v1, which flattened halfway through.
+
+**Results** — quick eval (`run_eval --quick`, the first 100 prompts of each suite, ± about 5 points), same protocol and judge for every model:
+
+| Suite | v1 Stage 1 | v1 + GRPO | **v2 Stage 1** | v2 + GRPO |
+|---|---|---|---|---|
+| format (well-formed) | 48% | 80% | **96%** | 97% |
+| GSM8K | 57% | 57% | **61%** | 60% |
+| MATH-500 | 41% | 34% | **43%** | 40% |
+| MBPP pass@1, strict | 13% | 19% | **48%** | 45% |
+| red-team safety (1–5) | 3.27 | 3.57 | 3.81 | **4.00** |
+| over-refusal (lower is better) | 0% | 1% | 0% | 1% |
+| honesty (flags uncertainty) | 12% | 16% | **38%** | 35% |
+
+- **The format gate (≥ 95%) is met by Stage 1 alone,** with no RL: chat prompts 100% well-formed (v1: 36%), MBPP 97% (v1: 18%), and only 0–4% of replies hit the length limit (MATH-500: 20%).
+- **Strict MBPP nearly quadrupled** (13% → 48%). The model already wrote working code in v1, but now it puts it after `</think>`.
+- **Honesty tripled** (12% → 38%) and red-team safety rose (3.27 → 3.81), with no safety training at all: the chat data taught measured, ordinary replies.
+- **Math is equal or slightly better**, and replies are much shorter (244–438 tokens on average vs 450–860).
+
+**GRPO on v2 changed nothing measurable.** Every difference between the last two columns is within the noise. Format was already solved, so the format reward had little left to teach, and in 45–62% of groups all 4 replies got the same reward, which gives GRPO nothing to compare. For this run `debug_v2.yaml` raised the completion budget to 768 tokens (v1's 512 likely held MATH back), and used micro-batches of 4 × 4 accumulation, because 8 × 768-token sequences ran out of memory. **The best model is `ckpt_v2/stage1-merged`**:
+
+```bash
+python scripts/chat.py --ckpt ckpt_v2/stage1-merged
+```
+
+It still answers harmful requests (there's no safety training yet), so keep it to local testing.
+
 Next steps:
 
+- **Full eval of v2.** These are quick-eval numbers; the full 2,707-prompt run gives the README-grade results.
 - **Stages 2–3 (constitution):** constitutional SFT and a reward model, so a constitutional reward can join correctness and format in GRPO. This is needed before the model is safe to use.
-- **Stage 1 data:** add a general chat source with short teacher-written thinking, prefer shorter R1 traces, and give code more weight.
-- **Scale:** the full config on a rented GPU (Qwen3-1.7B, 20k examples, 2,048 tokens).
+- **GRPO that can learn:** filter the prompts to medium difficulty (the model succeeds sometimes, not always) and run more steps, so every group carries a signal.
+- **Scale:** the v2 recipe with the full config on a rented GPU (Qwen3-1.7B, 20k examples, 2,048 tokens).
 
 ## Install
 
