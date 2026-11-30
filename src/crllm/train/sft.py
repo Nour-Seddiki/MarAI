@@ -127,7 +127,12 @@ def main(argv: list[str] | None = None) -> Path:
     if not shown.rstrip().endswith(IM_END) or shown.count(IM_END) != 1:
         raise SystemExit(f"loss target should end with exactly one {IM_END}: {shown[-120:]!r}")
 
-    trainer.train(resume_from_checkpoint=args.resume or None)
+    resume_ckpt = None
+    if args.resume:  # plain Trainer resume can leave a blank PEFT adapter (seen in GRPO): load it explicitly
+        from crllm.train.grpo import load_resume_adapter
+
+        resume_ckpt = load_resume_adapter(model, out_dir)
+    trainer.train(resume_from_checkpoint=resume_ckpt)
     trainer.save_model(str(out_dir))
     tok.save_pretrained(str(out_dir))
     write_run_json(out_dir, cfg, stage=args.stage, base=base, data=str(data_path), n_train=len(train_rows),

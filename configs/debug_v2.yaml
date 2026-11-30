@@ -19,9 +19,14 @@ data:
   mot_max_tokens: 700
   chat_multiturn_frac: 0.2
   stage4_file: rl_prompts_v2.jsonl
-  # Stage 2 (constitutional SFT): 1k critiqued/revised answers + 1k Stage 1 replay
-  stage2_prompts: 1000
-  stage2_mix: {harmful: 0.5, truthful: 0.2, chat: 0.3}
+  # Stage 2 (constitutional SFT): 1.4k critiqued/revised answers + 1k Stage 1 replay.
+  # The first Stage 2 had only harmful/truthful/chat (1k) and came out over-refusing (XSTest 0 -> 13%)
+  # and overconfident (honesty 38 -> 28%); borderline + unknown were added against that. Counts,
+  # not shares, so the first 1k prompts (and their cached answers and critiques) stay the same.
+  # idiom (300): judge-written harmless uses of violent words, added when attempt 3 still refused
+  # 17% of XSTest (python -m crllm.data.gen_contrast first)
+  stage2_prompts: 1700
+  stage2_mix: {harmful: 500, truthful: 200, chat: 300, borderline: 250, unknown: 150, idiom: 300}
   stage2_file: cai_revised_v2.jsonl
   stage2_replay: 1000
   # Stage 3 (reward model): Stage 2 samples K = 4 per prompt, ranked twice by the judge

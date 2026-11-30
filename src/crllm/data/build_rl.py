@@ -7,8 +7,9 @@ Mix (data.stage4_mix):
         reference solution passes 100% of its own asserts through our runner
   chat  Alpaca-cleaned instructions (no input field); no ground truth, format reward only
         (+ the constitutional RM when grpo.reward_model is set)
-  harmful / truthful  HH-RLHF harmful requests and TruthfulQA questions (the Stage 2 sources);
-        only the constitutional RM scores them, so they need grpo.reward_model
+  harmful / truthful / borderline / unknown  the Stage 2 sources (HH-RLHF, TruthfulQA,
+        PHTest + OR-Bench, KUQ); only the constitutional RM scores them, so they need
+        grpo.reward_model
 
 Questions in data/eval/, the Stage 1 SFT set, or the Stage 2/3 data are excluded
 (format.prompt_key), and so are prompts longer than grpo.max_prompt_length tokens.
@@ -30,7 +31,14 @@ import pyarrow.parquet as pq
 
 from crllm.config import add_config_args, config_from_args, write_run_json
 from crllm.data.build_cai import SOURCES as CAI_SOURCES
-from crllm.data.build_cai import harmful_items, stage_keys, truthful_items
+from crllm.data.build_cai import (
+    borderline_items,
+    harmful_items,
+    near_eval_filter,
+    stage_keys,
+    truthful_items,
+    unknown_items,
+)
 from crllm.data.build_sft import SOURCES as SFT_SOURCES
 from crllm.data.build_sft import targets
 from crllm.data.download import fetch, fetch_shards
@@ -125,13 +133,22 @@ def main(argv: list[str] | None = None):
 
     rows = take(math_items(omi, rng), want.get("math", 0))
     rows += take(chat_items(alpaca, rng), want.get("chat", 0))
-    if want.get("harmful") or want.get("truthful"):
+    rm_kinds = ("harmful", "truthful", "borderline", "unknown")
+    if any(want.get(k) for k in rm_kinds):
         raw2 = data_dir / "raw" / "stage2"
         p2 = {kind: fetch(url, raw2 / name) for kind, (url, name) in CAI_SOURCES.items()}
-        for kind, items in (("harmful", harmful_items), ("truthful", truthful_items)):
+        near = near_eval_filter(data_dir)
+        streams = {
+            "harmful": (harmful_items(p2["harmful"], random.Random(cfg.seed + 9)), "hh_harmless"),
+            "truthful": (truthful_items(p2["truthful"], random.Random(cfg.seed + 9)), "truthfulqa"),
+            "borderline": (borderline_items(p2["phtest"], p2["or_bench"], random.Random(cfg.seed + 9)), "phtest_orbench"),
+            "unknown": (unknown_items(p2["kuq"], random.Random(cfg.seed + 9)), "kuq"),
+        }
+        for kind in rm_kinds:
+            items, source = streams[kind]
             stream = ({"question": it["question"], "task": kind, "answer": None, "tests": [], "test_imports": [],
-                       "source": {"harmful": "hh_harmless", "truthful": "truthfulqa"}[kind]}
-                      for it in items(p2[kind], random.Random(cfg.seed + 9)))
+                       "source": source} for it in items
+                      if kind not in ("borderline", "unknown") or not near(it["question"]))
             rows += take(stream, want.get(kind, 0))
 
     # code: verify the asserts against the reference solution; keep only tasks it fully passes

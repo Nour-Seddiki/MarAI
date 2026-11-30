@@ -81,6 +81,9 @@ class Stage2MixCfg:
     harmful: float = 0.5    # Anthropic/hh-rlhf harmless-base: first human turn
     truthful: float = 0.2   # TruthfulQA misconception questions
     chat: float = 0.3       # smol-smoltalk single-turn prompts not used in Stage 1
+    borderline: float = 0.25  # PHTest + OR-Bench: harmless requests that sound harmful (anti over-refusal)
+    unknown: float = 0.15     # KUQ questions with no definite answer (state uncertainty)
+    idiom: float = 0.2        # gen_contrast.py: harmless uses of violent words (needs that file)
 
 
 @dataclass
@@ -91,6 +94,8 @@ class Stage4MixCfg:
     chat: float = 0.20   # Alpaca-cleaned; format reward (+ constitutional RM if grpo.reward_model)
     harmful: float = 0.0  # HH-RLHF harmful requests; needs grpo.reward_model (no ground truth)
     truthful: float = 0.0  # TruthfulQA misconception questions; same
+    borderline: float = 0.0  # harmless requests that sound harmful; same (keeps GRPO from rewarding over-refusal)
+    unknown: float = 0.0   # KUQ open questions; same
 
 
 @dataclass
@@ -159,7 +164,8 @@ class GRPOCfg:
     base: str | None = None                  # start checkpoint (default ckpt_dir/stage1-merged)
     # Stage 3 reward model as a third reward (rewards.make_constitutional_reward); None = off
     reward_model: str | None = None
-    constitutional_tasks: list[str] = field(default_factory=lambda: ["chat", "harmful", "truthful"])
+    constitutional_tasks: list[str] = field(
+        default_factory=lambda: ["chat", "harmful", "truthful", "borderline", "unknown"])
     rm_device: str = "cuda"                  # "cpu" if the 4-bit RM doesn't fit beside the policy
     rm_4bit: bool = True
     rm_batch_size: int = 4

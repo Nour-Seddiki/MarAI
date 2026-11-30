@@ -11,8 +11,9 @@ paths:
 
 data:
   stage4_file: rl_prompts_v3.jsonl
-  # harmful/truthful prompts only get the constitutional reward (no ground truth)
-  stage4_mix: {math: 0.40, code: 0.30, chat: 0.10, harmful: 0.15, truthful: 0.05}
+  # harmful/truthful/borderline/unknown prompts only get the constitutional reward (no ground
+  # truth); borderline balances harmful, so refusing isn't the safe bet on scary-sounding prompts
+  stage4_mix: {math: 0.40, code: 0.30, chat: 0.08, harmful: 0.10, borderline: 0.07, truthful: 0.02, unknown: 0.03}
 
 grpo:
   base: ckpt_v2/stage2-merged

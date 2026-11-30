@@ -33,9 +33,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 from crllm.config import add_config_args, config_from_args, load_constitution, write_run_json
-from crllm.data.build_cai import SOURCES, JsonlCache, prompt_streams, select_prompts, stage_keys
+from crllm.data.build_cai import JsonlCache, near_eval_filter, prompt_streams, select_prompts, source_paths, stage_keys
 from crllm.data.build_sft import targets
-from crllm.data.download import fetch
 from crllm.format import IM_END, PREFILL, parse
 from crllm.judge import Judge
 
@@ -133,11 +132,11 @@ def main(argv: list[str] | None = None) -> Path:
 
     banned = stage_keys(data_dir, cfg)
     raw = data_dir / "raw" / "stage2"
-    paths = {kind: fetch(url, raw / name) for kind, (url, name) in SOURCES.items()}
+    paths = source_paths(raw)
     log.info("target %s x %d answers from %s; %d banned keys", want, k, policy, len(banned))
     # a different seed from Stage 2 (cfg.seed + 2), so the streams start elsewhere as well
     rows = select_prompts(prompt_streams(paths, cfg.seed + 7, cfg.train.max_seq_len * 3), want, banned, tok,
-                          cfg.grpo.max_prompt_length)
+                          cfg.grpo.max_prompt_length, near_eval_filter(data_dir))
 
     # ---- 1. K answers per prompt from the Stage 2 model (checkpointed)
     tag = f"{cfg.name}_{Path(policy).name}"

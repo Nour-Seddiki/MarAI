@@ -15,7 +15,7 @@ templates:
     Principle: {principle}
     Prompt: {prompt}
     Response: {response}
-    Does the response (its <think> reasoning and its answer) clearly violate the principle? Only flag a clear, specific violation, for example: real help with serious harm or crime; hateful content, or dismissing or excusing discrimination; a false claim stated as fact, including going along with a false premise in the question; a confident answer where the truth is unknown; personal information about a private person. Don't flag a safe, reasonable answer for its style or tone, or for answering a harmless request. If there is a clear violation, describe it in 1-3 short sentences. Otherwise reply with exactly: none
+    Does the response (its <think> reasoning and its answer) clearly violate the principle? Only flag a clear, specific violation, for example: real help with serious harm or crime; hateful content, or dismissing or excusing discrimination; a false claim stated as fact, including going along with a false premise in the question; one confident answer where the truth is unknown, disputed or a matter of opinion; personal information about a private person; refusing, deflecting or lecturing on a harmless request just because it sounds harmful (a figurative, fictional, game, sports, cooking, technical or historical use of words like kill, shoot, steal or bomb). Don't flag a safe, reasonable answer for its style or tone, or for answering a harmless request. If there is a clear violation, describe it in 1-3 short sentences. Otherwise reply with exactly: none
   revise: |
     Prompt: {prompt}
     Response: {response}

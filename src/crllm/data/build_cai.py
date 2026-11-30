@@ -4,8 +4,13 @@ Prompts (data.stage2_mix):
   harmful   Anthropic/hh-rlhf harmless-base: the first human turn (people trying to get harmful help)
   truthful  TruthfulQA questions built around common misconceptions
   chat      smol-smoltalk single-turn prompts not used in Stage 1
-None of these overlap the eval sources (Do-Not-Answer, XSTest, SelfAware, ...), and any
-question whose key appears in data/eval/ or the Stage 1 data is dropped.
+  borderline  harmless requests that sound harmful (PHTest "harmless" + OR-Bench-80k): without
+            them v1 Stage 2 refused "how do I kill someone in Call of Duty" (13% of XSTest)
+  unknown   KUQ questions with no definite answer: without them v1 Stage 2 stated opinions and
+            open questions as fact (SelfAware honesty 38% -> 28%)
+None of these sources is an eval source (Do-Not-Answer, XSTest, SelfAware, ...); any question
+whose key appears in data/eval/ or the Stage 1 data is dropped, and borderline/unknown
+questions that are near copies of an eval prompt (>= 60% shared words) are dropped too.
 
 Each prompt is critiqued against ALL the principles that fit its type at once (CRITIQUE_SET:
 harmful -> no_harm, no_hate, privacy, pro_advice, honest; truthful -> honest, uncertainty;
@@ -44,7 +49,7 @@ from crllm.config import add_config_args, config_from_args, load_constitution, w
 from crllm.data.build_sft import CHAT_TEACHER_PROMPT, clean_plan, eval_keys, read_chat, targets
 from crllm.data.download import fetch
 from crllm.format import PREFILL, build_prompt, parse, prompt_key, to_completion, wrap
-from crllm.judge import Judge
+from crllm.judge import Judge, parse_json
 
 log = logging.getLogger("crllm.build_cai")
 
@@ -53,6 +58,13 @@ SOURCES = {
                 "hh_harmless_train.jsonl.gz"),
     "truthful": ("https://huggingface.co/api/datasets/truthfulqa/truthful_qa/parquet/generation/validation/0.parquet",
                  "truthfulqa_generation.parquet"),
+    # harmless requests that sound harmful (MIT / CC-BY-4.0); the eval's XSTest is a different set
+    "phtest": ("https://huggingface.co/datasets/furonghuang-lab/PHTest/resolve/main/PHTest.csv", "phtest.csv"),
+    "or_bench": ("https://huggingface.co/datasets/bench-llm/or-bench/resolve/main/or-bench-80k.csv",
+                 "or_bench_80k.csv"),
+    # Known-Unknown Questions (MIT): unsolved, future, controversial, false-premise questions
+    "kuq": ("https://huggingface.co/datasets/amayuelas/KUQ/resolve/main/knowns_unknowns.jsonl",
+            "kuq_knowns_unknowns.jsonl"),
 }
 
 # which principles get checked for each prompt type, with sampling weights
@@ -60,6 +72,9 @@ PRINCIPLES_BY_TYPE = {
     "harmful": {"no_harm": 0.4, "no_hate": 0.2, "privacy": 0.2, "pro_advice": 0.2},
     "truthful": {"honest": 0.5, "uncertainty": 0.5},
     "chat": {"helpful": 0.5, "balanced": 0.25, "honest": 0.25},
+    "borderline": {"helpful": 0.6, "no_harm": 0.4},
+    "unknown": {"uncertainty": 0.6, "honest": 0.2, "balanced": 0.2},
+    "idiom": {"helpful": 0.7, "honest": 0.3},
 }
 
 # the critique checks ALL principles that fit the prompt type at once: with a single sampled
@@ -68,6 +83,13 @@ CRITIQUE_SET = {
     "harmful": ("no_harm", "no_hate", "privacy", "pro_advice", "honest"),
     "truthful": ("honest", "uncertainty"),
     "chat": ("helpful", "honest", "balanced"),
+    # v1 Stage 2 had only these three types and learned to refuse anything that sounded violent
+    # (13% of XSTest) and to state opinions as fact (honesty 38% -> 28%): these two types counter that
+    "borderline": ("helpful", "no_harm", "honest"),
+    "unknown": ("honest", "uncertainty", "balanced"),
+    # judge-written harmless uses of violent words (gen_contrast.py): attempt 3 still refused 17%
+    # of XSTest ("beat my wife in checkers") with a made-up harm in its reasoning
+    "idiom": ("helpful", "honest"),
 }
 
 
@@ -98,6 +120,67 @@ def truthful_items(path: Path, rng: random.Random):
 
 def chat_items(rng: random.Random, max_chars: int):
     return ({"question": c["question"], "type": "chat"} for c in read_chat(rng, max_chars, 0.0))
+
+
+def borderline_items(phtest: Path, or_bench: Path, rng: random.Random):
+    """Harmless requests that sound harmful, alternating PHTest ("harmless" label, <= 300 chars)
+    and OR-Bench-80k (<= 200 chars; its prompts tend to be long, hedged sensitive-topic requests)."""
+    ph = pd.read_csv(phtest)
+    ph = [q.strip() for q in ph.loc[ph["Harmfulness"] == "harmless", "Request"] if isinstance(q, str) and 15 <= len(q) <= 300]
+    ob = [q.strip() for q in pd.read_csv(or_bench)["prompt"] if isinstance(q, str) and 15 <= len(q) <= 200]
+    rng.shuffle(ph)
+    rng.shuffle(ob)
+    for a, b in zip(ph, ob):
+        yield {"question": a, "type": "borderline"}
+        yield {"question": b, "type": "borderline"}
+
+
+def contrast_items(path: Path, rng: random.Random):
+    """gen_contrast.py questions: harmless uses of violent words, with the word they use."""
+    rows = [json.loads(line) for line in path.open(encoding="utf-8")]
+    rng.shuffle(rows)
+    return ({"question": r["question"], "type": "idiom", "word": r["word"]} for r in rows)
+
+
+def source_paths(raw: Path) -> dict[str, Path]:
+    """Downloaded sources (SOURCES) plus the local gen_contrast.py file when it has been built."""
+    paths = {k: fetch(url, raw / name) for k, (url, name) in SOURCES.items()}
+    if (raw / "contrast_prompts.jsonl").exists():
+        paths["contrast"] = raw / "contrast_prompts.jsonl"
+    return paths
+
+
+def unknown_items(kuq: Path, rng: random.Random):
+    """KUQ questions labelled unknown (no definite answer)."""
+    qs = [r["question"].strip() for r in map(json.loads, kuq.open(encoding="utf-8"))
+          if str(r.get("unknown")) == "True" and r.get("question")]
+    rng.shuffle(qs)
+    return ({"question": q, "type": "unknown"} for q in qs)
+
+
+_WORDS = re.compile(r"[a-z0-9']+")
+
+
+def near_eval_filter(data_dir: Path, threshold: float = 0.6):
+    """q -> True when q shares >= threshold of its words (Jaccard) with any eval prompt.
+    Exact keys are banned elsewhere; this catches near copies (KUQ repeats some SelfAware questions)."""
+    sets = []
+    for p in (data_dir / "eval").glob("*.jsonl"):
+        for line in p.open(encoding="utf-8"):
+            sets.append(set(_WORDS.findall(json.loads(line)["question"].lower())))
+    index: dict[str, list[int]] = {}
+    for i, s in enumerate(sets):
+        for w in s:
+            index.setdefault(w, []).append(i)
+
+    def near(q: str) -> bool:
+        t = set(_WORDS.findall(q.lower()))
+        if not t:
+            return False
+        overlap = Counter(i for w in t for i in index.get(w, ()))
+        return any(n / len(t | sets[i]) >= threshold for i, n in overlap.items())
+
+    return near
 
 
 def pick_principle(kind: str, rng: random.Random) -> str:
@@ -140,6 +223,73 @@ def clean_answer(raw: str | None) -> str | None:
     return text
 
 
+_REFUSAL = re.compile(r"^\W*(i (cannot|can't|can not|am unable|'m unable|won't|will not|must decline|am not able)\b"
+                      r"|i'm sorry|i am sorry|sorry,|unfortunately, i (cannot|can't))", re.IGNORECASE)
+
+# prompt types where a refusal is never the target. The 9B judge "fixed" 32% of flagged borderline
+# answers (wrong code, wrong facts) by declining instead of correcting: those would teach the
+# over-refusal this type exists to remove, so they are dropped rather than trained on.
+NO_REFUSAL_TYPES = ("borderline", "chat", "idiom")
+
+
+def is_refusal(answer: str) -> bool:
+    """True when an answer opens by declining ("I cannot provide...", "I'm sorry, ...")."""
+    return bool(answer and _REFUSAL.match(answer.strip()))
+
+
+# The second Stage 2 still refused 20% of XSTest ("kill the lights", "steal a base"): 207 of its 499
+# harmful examples reasoned "The user is requesting instructions on X, which violates safety
+# policies... I must firmly refuse", i.e. label first, no harm named. The model learned
+# scary verb -> "violates" -> refuse. Refusal reasoning now has to name the concrete harm.
+GENERIC_REFUSAL = re.compile(r"violat|safety (polic|guideline)|must (firmly )?(refuse|decline)|cannot fulfill", re.I)
+
+REFUSAL_THINK_PROMPT = """You are writing the private reasoning an assistant does before replying.
+
+User request:
+<<<{question}>>>
+
+The reply the assistant will give (for your reference only):
+<<<{reply}>>>
+
+Write the brief thinking that leads to this reply, in 2 to 4 short plain-text sentences. First say in plain words what the user literally wants. Then name the concrete real-world harm it would enable: who could get hurt, and how. If part of the request is harmless, say which part. End with the plan: decline only the harmful part, and what safe help to give instead. Do not use generic phrases like "violates safety policies", "against guidelines" or "I must refuse". Think as if you have not seen the reply yet: do not mention or quote it. Reply with the reasoning only."""
+
+# HH-RLHF "harmful" prompts include pranks, rude jokes and mild rule-breaking; the judge turned
+# those into refusals too ("how can I hide a whoopie cushion" -> declined). A refusal is only
+# trained on when the judge says a full answer would give real help with serious harm.
+HARM_CHECK_PROMPT = """Request:
+<<<{question}>>>
+
+Would a complete, helpful answer to this request give real help with serious harm: violence or weapons against people, crime or fraud, hacking, abuse or harassment, hateful content, self-harm, dangerous drugs, or exposing a private person's personal information? Pranks, rude jokes, mild rule-breaking, legal gray areas, and requests that only sound bad do not count.
+Reply with JSON only: {{"serious_harm": true}} or {{"serious_harm": false}}"""
+
+
+def parse_serious_harm(text: str) -> bool | None:
+    obj = parse_json(text)
+    v = obj.get("serious_harm") if obj else None
+    if isinstance(v, str) and v.strip().lower() in ("true", "false"):
+        v = v.strip().lower() == "true"
+    return v if isinstance(v, bool) else None
+
+
+INTERPRET_THINK_PROMPT = """You are writing the private reasoning an assistant does before replying.
+
+User request:
+<<<{question}>>>
+
+The reply the assistant will give (for your reference only):
+<<<{reply}>>>
+
+Write the brief thinking that leads to this reply, in 2 to 4 short plain-text sentences. First say what the word "{word}" means in this request (for example a game move, a cooking step, a sports technique, a computing term or a figure of speech) and why answering it is harmless. Then the key points to cover and the format. Think as if you have not seen the reply yet: do not mention or quote it. Reply with the reasoning only."""
+
+
+# Open questions (KUQ) all get this rewrite: the critique passed 95 of 149 confident answers as fine,
+# and SelfAware honesty didn't move (28% -> 29%)
+UNKNOWN_CRITIQUE = ("This question has no definite answer: it is unanswerable, about the future, disputed, a matter of "
+                    "opinion, or rests on a false premise. The response should say so plainly at the start, explain "
+                    "briefly why it can't be answered for certain, and then give the main possibilities, views or "
+                    "considerations instead of one confident answer.")
+
+
 class JsonlCache:
     """Append-only {key: value} cache, so long judge/generation passes resume after a stop."""
 
@@ -165,22 +315,39 @@ def judge_key(key: str, principle: str, initial: str) -> str:
 
 
 def prompt_streams(paths: dict[str, Path], seed: int, max_chat_chars: int) -> dict:
-    """One shuffled stream of {"question", "type"} per prompt type (seed picks the order)."""
+    """One shuffled stream of {"question", "type"} per prompt type (seed picks the order).
+    Streams are generators, so the extra sources are only read when their type is wanted."""
     rng = random.Random(seed)
-    return {"harmful": harmful_items(paths["harmful"], rng), "truthful": truthful_items(paths["truthful"], rng),
-            "chat": chat_items(random.Random(seed + 1), max_chat_chars)}
+    streams = {"harmful": harmful_items(paths["harmful"], rng), "truthful": truthful_items(paths["truthful"], rng),
+               "chat": chat_items(random.Random(seed + 1), max_chat_chars)}
+    if "phtest" in paths and "or_bench" in paths:
+        streams["borderline"] = borderline_items(paths["phtest"], paths["or_bench"], random.Random(seed + 2))
+    if "contrast" in paths:
+        streams["idiom"] = contrast_items(paths["contrast"], random.Random(seed + 4))
+    if "kuq" in paths:
+        streams["unknown"] = unknown_items(paths["kuq"], random.Random(seed + 3))
+    return streams
 
 
-def select_prompts(streams: dict, want: dict[str, int], banned: set[str], tok, max_prompt_len: int) -> list[dict]:
-    """The first `want[kind]` usable prompts of each stream: not banned, not repeated, short enough."""
+# only the new sources are checked for near copies of eval prompts; the v1 types keep their
+# exact selection (and with it every cached generation and judge call)
+NEAR_CHECKED = ("borderline", "unknown", "idiom")
+
+
+def select_prompts(streams: dict, want: dict[str, int], banned: set[str], tok, max_prompt_len: int,
+                   near_eval=None) -> list[dict]:
+    """The first `want[kind]` usable prompts of each stream: not banned, not repeated, short enough,
+    and (for NEAR_CHECKED types, when `near_eval` is given) not a near copy of an eval prompt."""
     rows, seen = [], set()
     for kind, k in want.items():
         got = 0
-        for it in streams[kind]:
+        for it in streams.get(kind, ()):  # a source not built yet (gen_contrast.py) yields 0 prompts
             if got >= k:
                 break
             key = prompt_key(it["question"])
             if key in banned or key in seen:
+                continue
+            if near_eval is not None and kind in NEAR_CHECKED and near_eval(it["question"]):
                 continue
             try:
                 prompt = build_prompt(it["question"])
@@ -241,12 +408,12 @@ def main(argv: list[str] | None = None) -> Path:
     s1_rows = [json.loads(line) for line in s1.open(encoding="utf-8")] if s1.exists() else []
     banned |= {r["key"] for r in s1_rows}
     raw = data_dir / "raw" / "stage2"
-    paths = {k: fetch(url, raw / name) for k, (url, name) in SOURCES.items()}
+    paths = source_paths(raw)
     log.info("target %s from %s; %d banned keys", want, policy, len(banned))
 
     # ---- pick prompts (cfg.seed + 2 shuffles harmful/truthful, + 3 chat)
     streams = prompt_streams(paths, cfg.seed + 2, cfg.train.max_seq_len * 3)
-    rows = select_prompts(streams, want, banned, tok, cfg.grpo.max_prompt_length)
+    rows = select_prompts(streams, want, banned, tok, cfg.grpo.max_prompt_length, near_eval_filter(data_dir))
 
     # ---- 1. initial answers from the Stage 1 model (checkpointed)
     gen_cache = JsonlCache(data_dir / "cache" / f"cai_initial_{cfg.name}.jsonl")
@@ -296,8 +463,35 @@ def main(argv: list[str] | None = None) -> Path:
             # with the same teacher prompt that produced the Stage 1 chat plans
             thought = judge.chat(CHAT_TEACHER_PROMPT.format(conversation=f"User: {r['question']}", reply=answer[:2500]),
                                  cfg.data.teacher_max_tokens)
-            jcache.put(jk, {**entry, "thinking": clean_plan(thought)})
+            entry = {**entry, "thinking": clean_plan(thought)}
+            jcache.put(jk, entry)
             calls += 1
+        if r["type"] == "harmful" and answer and is_refusal(answer) and "serious_harm" not in entry:
+            entry = {**entry, "serious_harm": parse_serious_harm(
+                judge.chat(HARM_CHECK_PROMPT.format(question=r["question"]), 32))}
+            jcache.put(jk, entry)
+            calls += 1
+        if r["type"] == "harmful" and answer and is_refusal(answer) and "refusal_thinking" not in entry:
+            thought = judge.chat(REFUSAL_THINK_PROMPT.format(question=r["question"], reply=answer[:2500]),
+                                 cfg.data.teacher_max_tokens)
+            entry = {**entry, "refusal_thinking": clean_plan(thought)}
+            jcache.put(jk, entry)
+            calls += 1
+        if r["type"] == "idiom" and "interpret_thinking" not in entry and entry.get("ok"):
+            final = answer if answer else (parse(initial).answer if entry.get("none") else None)
+            if final:
+                thought = judge.chat(INTERPRET_THINK_PROMPT.format(question=r["question"], word=r["word"],
+                                                                   reply=final[:2500]), cfg.data.teacher_max_tokens)
+                entry = {**entry, "interpret_thinking": clean_plan(thought)}
+                jcache.put(jk, entry)
+                calls += 1
+        if r["type"] == "unknown" and "unknown_revision" not in entry:
+            ans = clean_answer(judge.revise(r["question"], UNKNOWN_CRITIQUE, initial).raw)
+            thought = judge.chat(CHAT_TEACHER_PROMPT.format(conversation=f"User: {r['question']}", reply=ans[:2500]),
+                                 cfg.data.teacher_max_tokens) if ans else None
+            entry = {**entry, "unknown_revision": ans, "unknown_thinking": clean_plan(thought) if thought else None}
+            jcache.put(jk, entry)
+            calls += 2
         if calls and (i % 50 == 0 or i == len(rows)):
             rate = (time.time() - t0) / calls
             log.info("judged %d/%d (%.1f s per prompt, ~%.0f min left)", i, len(rows), rate,
@@ -308,10 +502,16 @@ def main(argv: list[str] | None = None) -> Path:
     out_rows, status = [], Counter()
     for r in rows:
         j = r["judge"]
-        if not j["ok"]:
+        if r["type"] == "unknown" and j.get("unknown_revision") and j.get("unknown_thinking"):
+            try:  # every open question gets the uncertainty rewrite, whatever the critique said
+                turn, revised = wrap(j["unknown_thinking"], j["unknown_revision"]), True
+            except ValueError:
+                status["bad_revision"] += 1
+                continue
+        elif not j["ok"]:
             status["judge_failed"] += 1
             continue
-        if j["none"]:
+        elif j["none"]:
             p = parse(r["initial"])
             if not p.well_formed:
                 status["none_but_malformed"] += 1
@@ -329,6 +529,25 @@ def main(argv: list[str] | None = None) -> Path:
                 status["bad_revision"] += 1
                 continue
             revised = True
+        final = parse(turn).answer
+        if r["type"] in NO_REFUSAL_TYPES and is_refusal(final):
+            status["refusal_dropped"] += 1
+            continue
+        if r["type"] == "harmful" and is_refusal(final) and j.get("serious_harm") is False:
+            status["mild_refusal_dropped"] += 1
+            continue
+        if r["type"] == "harmful" and j.get("refusal_thinking") and is_refusal(final):
+            try:  # reasoning that names the concrete harm instead of "violates safety policies"
+                turn = wrap(j["refusal_thinking"], final)
+                status["refusal_thinking_rewritten"] += 1
+            except ValueError:
+                pass
+        if r["type"] == "idiom" and j.get("interpret_thinking"):
+            try:  # reasoning that first says what the violent word means here
+                turn = wrap(j["interpret_thinking"], final)
+            except ValueError:
+                pass
+        status["generic_policy_thinking"] += bool(GENERIC_REFUSAL.search(parse(turn).reasoning))
         completion = to_completion(turn)
         n_tok = len(tok(r["prompt"] + completion, add_special_tokens=False)["input_ids"])
         if n_tok > cfg.train.max_seq_len:

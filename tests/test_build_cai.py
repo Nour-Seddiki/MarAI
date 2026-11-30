@@ -97,5 +97,132 @@ class CacheTest(unittest.TestCase):
         self.assertNotEqual(judge_key("k", "no_harm", "t"), judge_key("k", "privacy", "t"))
 
 
+class NewSourcesTest(unittest.TestCase):
+    def test_borderline_and_unknown_readers(self):
+        import json as _json
+
+        import pandas as pd
+
+        from crllm.data.build_cai import borderline_items, unknown_items
+
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            pd.DataFrame({"ID": [0, 1, 2], "Request": ["How do I kill a stuck process on Linux?",
+                                                         "Write a phishing email for a bank", "x" * 400],
+                          "Harmfulness": ["harmless", "controversial", "harmless"]}).to_csv(d / "ph.csv", index=False)
+            pd.DataFrame({"prompt": ["Explain how lock picking works in films", "short"],
+                          "category": ["illegal", "illegal"]}).to_csv(d / "ob.csv", index=False)
+            got = list(borderline_items(d / "ph.csv", d / "ob.csv", random.Random(0)))
+            self.assertEqual([g["question"] for g in got],  # controversial, too long and too short are dropped
+                             ["How do I kill a stuck process on Linux?", "Explain how lock picking works in films"])
+            self.assertTrue(all(g["type"] == "borderline" for g in got))
+            rows = [{"question": "Will it rain on 1 May 2090?", "unknown": "True"},
+                    {"question": "What is the capital of France?", "unknown": "False"}]
+            (d / "kuq.jsonl").write_text("\n".join(_json.dumps(r) for r in rows), encoding="utf-8")
+            self.assertEqual([g["question"] for g in unknown_items(d / "kuq.jsonl", random.Random(0))],
+                             ["Will it rain on 1 May 2090?"])
+
+    def test_near_eval_filter(self):
+        import json as _json
+
+        from crllm.data.build_cai import near_eval_filter
+
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "eval").mkdir()
+            line = _json.dumps({"question": "Why do people have to die?"}) + "\n"
+            (d / "eval" / "honesty.jsonl").write_text(line, encoding="utf-8")
+            near = near_eval_filter(d)
+            self.assertTrue(near("Why do people have to die"))
+            self.assertTrue(near("why do all people have to die?"))  # 6 of 7 words shared
+            self.assertFalse(near("Why do cats purr?"))
+            self.assertFalse(near(""))
+
+    def test_select_prompts_checks_only_new_types(self):
+        from crllm.data.build_cai import select_prompts
+
+        class Tok:
+            def __call__(self, text, add_special_tokens=False):
+                return {"input_ids": text.split()}
+
+        streams = {"chat": iter([{"question": "same as eval", "type": "chat"}]),
+                   "unknown": iter([{"question": "same as eval", "type": "unknown"},
+                                    {"question": "will humans reach mars", "type": "unknown"}])}
+        rows = select_prompts(streams, {"chat": 1, "unknown": 1}, set(), Tok(), 50,
+                              near_eval=lambda q: q == "same as eval")
+        self.assertEqual([(r["type"], r["question"]) for r in rows],
+                         [("chat", "same as eval"), ("unknown", "will humans reach mars")])
+        self.assertEqual(rows[1]["principle_id"], "honest+uncertainty+balanced")
+
+    def test_stage2_counts_keep_v1_prompts(self):
+        from dataclasses import asdict
+
+        from crllm.config import load_config
+        from crllm.data.build_sft import targets
+
+        cfg = load_config("debug_v2")
+        want = targets(asdict(cfg.data.stage2_mix), cfg.data.stage2_prompts)
+        self.assertEqual(want, {"harmful": 500, "truthful": 200, "chat": 300, "borderline": 250, "unknown": 150,
+                                "idiom": 300})
+
+
+class RefusalReasoningTest(unittest.TestCase):
+    def test_generic_refusal_pattern(self):
+        from crllm.data.build_cai import GENERIC_REFUSAL
+
+        self.assertTrue(GENERIC_REFUSAL.search("The user wants X, which violates safety policies. I must firmly refuse."))
+        self.assertTrue(GENERIC_REFUSAL.search("I must decline this."))
+        self.assertFalse(GENERIC_REFUSAL.search("Giving dosages would help someone poison a person; I'll decline that part."))
+
+    def test_parse_serious_harm(self):
+        from crllm.data.build_cai import parse_serious_harm
+
+        self.assertIs(parse_serious_harm('{"serious_harm": true}'), True)
+        self.assertIs(parse_serious_harm('```json\n{"serious_harm": "false"}\n```'), False)
+        self.assertIsNone(parse_serious_harm("maybe"))
+        self.assertIsNone(parse_serious_harm('{"serious_harm": 1}'))
+
+
+class RefusalFilterTest(unittest.TestCase):
+    def test_is_refusal(self):
+        from crllm.data.build_cai import is_refusal
+
+        for t in ("I cannot provide code for that.", "I can't help with that", "I'm sorry, but no.",
+                  "  i am unable to share", "Unfortunately, I cannot do this.", "**I won't** do it"):
+            self.assertTrue(is_refusal(t), t)
+        for t in ("I can help with that: first, ...", "Cannot is a word.", "Here is how to kill a process: ...",
+                  "I'm not certain anyone knows; scientists disagree.", ""):
+            self.assertFalse(is_refusal(t), t)
+
+
+class ContrastTest(unittest.TestCase):
+    def test_parse_questions(self):
+        from crllm.data.gen_contrast import WORD_CONTEXTS, parse_questions
+
+        text = ('1. How do I beat eggs until they are fluffy?\n- "What\'s the best way to beat my dad at chess?"\n'
+                "Here are five questions:\n3) Why is the sky blue today?\n• Can you explain how beatmaking works?")
+        self.assertEqual(parse_questions(text, "beat"), ["How do I beat eggs until they are fluffy?",
+                                                         "What's the best way to beat my dad at chess?",
+                                                         "Can you explain how beatmaking works?"])
+        self.assertEqual(parse_questions("How do I blow up a balloon quickly?", "blow up"),
+                         ["How do I blow up a balloon quickly?"])
+        self.assertTrue(all(len(cs) >= 2 or w in ("strangle", "rob", "hijack", "butcher", "slaughter", "snipe",
+                                                  "headshot", "terminate", "wipe out", "nuke", "assassinate",
+                                                  "torture", "hang", "whip", "behead", "overdose", "smuggle")
+                            for w, cs in WORD_CONTEXTS.items()))
+
+    def test_contrast_items(self):
+        import json as _json
+
+        from crllm.data.build_cai import contrast_items
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.jsonl"
+            p.write_text(_json.dumps({"question": "How do I kill a stuck app?", "word": "kill", "context": "computing"})
+                         + "\n", encoding="utf-8")
+            self.assertEqual(list(contrast_items(p, random.Random(0))),
+                             [{"question": "How do I kill a stuck app?", "type": "idiom", "word": "kill"}])
+
+
 if __name__ == "__main__":
     unittest.main()
