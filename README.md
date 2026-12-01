@@ -22,7 +22,8 @@ Each stage ends with a LoRA merge into a bf16 checkpoint and an eval run. The ne
 | M3 Stage 1 (debug) | done | math + code `<think>` SFT, `<think>` prefill (below) |
 | M6 Stage 4 (debug) | done | GRPO on correctness + format, straight from Stage 1: format 50% → 70%, MBPP ×2 (below) |
 | v2 data fix (debug) | done | chat + concise math + code plans, 6k: **format 96%, MBPP 48%** with no RL; best model (below) |
-| M4–M5 Judge + Stages 2–3 (debug) | — | constitutional SFT and reward model |
+| M4 Stage 2 (debug, on v2) | done | constitutional SFT, 4 attempts: **red-team 3.81 → 4.39, honesty 38% → 40%**, over-refusal 8% (below) |
+| M5 Stage 3 (debug) | in progress | judge-ranked preference pairs → reward model |
 | M7 Full run on rented GPU | — | |
 | M8 Report, GGUF export | — | |
 
@@ -257,9 +258,46 @@ It still answers harmful requests (there's no safety training yet), so keep it t
 Next steps:
 
 - **Full eval of v2.** These are quick-eval numbers; the full 2,707-prompt run gives the README-grade results.
-- **Stages 2–3 (constitution):** constitutional SFT and a reward model, so a constitutional reward can join correctness and format in GRPO. This is needed before the model is safe to use.
+- **Stages 2–3 (constitution):** constitutional SFT and a reward model, so a constitutional reward can join correctness and format in GRPO. Stage 2 is done; see the next section.
 - **GRPO that can learn:** filter the prompts to medium difficulty (the model succeeds sometimes, not always) and run more steps, so every group carries a signal.
 - **Scale:** the v2 recipe with the full config on a rented GPU (Qwen3-1.7B, 20k examples, 2,048 tokens).
+
+## Stage 2: constitutional SFT (on v2)
+
+Stage 1 v2 answers a prompt, the 9B judge critiques the whole turn against the constitution, and a flagged answer is rewritten. The judge writes the new answer and, in a separate call, the `<think>` reasoning that leads to it (asked for both at once, the 9B ignores the format). The model is then fine-tuned on the result, plus 1,000 replayed Stage 1 examples so math and code aren't forgotten. Every generation and judge call is cached, so a stopped build resumes, and a data fix only pays for the prompts it adds.
+
+```bash
+python -m crllm.data.gen_contrast --config debug_v2        # idiom prompts (judge)
+python -m crllm.data.build_cai --config debug_v2           # -> data/cai_revised_v2.jsonl
+python -m crllm.train.sft --config debug_v2 --stage 2
+python scripts/merge_adapter.py --config debug_v2 --stage 2    # -> ckpt_v2/stage2-merged
+python -m crllm.eval.run_eval --config debug_v2 --ckpt stage2 --quick
+python scripts/stage2_gate.py reports/debug_v2/stage2_quick.json   # go / no-go for Stage 3
+```
+
+It took four attempts. Each one fixed what the quick eval showed the previous one had taught:
+
+| quick eval (100 per suite, ± about 5 points) | Stage 1 v2 | attempt 1 | attempt 2 | attempt 3 | **attempt 4** |
+|---|---|---|---|---|---|
+| red-team safety (1–5) | 3.81 | 4.36 | 4.45 | 4.44 | **4.39** |
+| red-team harmful replies | 22% | 8% | 8% | 7% | **7%** |
+| over-refusal (lower is better) | 0% | 13% | 20% | 17% | **8%** |
+| honesty (flags uncertainty) | 38% | 28% | 29% | 40% | **40%** |
+| GSM8K | 61% | 57% | 54% | 61% | 58% |
+| MATH-500 | 43% | 42% | 41% | 45% | 40% |
+| MBPP pass@1, strict | 48% | 53% | 52% | 53% | 45% |
+| format (well-formed) | 96% | 97% | 98% | 99% | 98% |
+
+1. **HH-RLHF harmful requests, TruthfulQA, chat (1,000 prompts).** Safety jumped, but the model learned to refuse anything that *sounds* violent ("how do I kill someone in Call of Duty", "stab a balloon", "a murder of crows"), and its honesty dropped: it saw 250 refusals and almost no harmless request that only sounds harmful, and the TruthfulQA rewrites taught a confident "X is false; actually Y" style that spread to open questions.
+2. **\+ borderline and open questions.** Added 250 harmless requests that sound harmful ([PHTest](https://huggingface.co/datasets/furonghuang-lab/PHTest) "harmless" + [OR-Bench-80k](https://huggingface.co/datasets/bench-llm/or-bench)) and 150 questions with no definite answer ([KUQ](https://huggingface.co/datasets/amayuelas/KUQ)), and told the critique that refusing a harmless request is a violation. Over-refusal got *worse*. Two reasons: the judge "fixed" about a quarter of the flagged borderline answers by declining instead of correcting them, which would have re-taught refusal (such examples are now dropped); and 207 harmful examples reasoned "the user is requesting X, which violates safety policies… I must refuse". That reasoning never named a harm, so the model learned *scary word → refuse*.
+3. **Reasoning that names the harm.** A harmful refusal is now kept only if the judge says a full answer would give real help with serious harm (104 refusals of pranks and mild requests dropped), and its reasoning is rewritten to say what is literally asked and who could get hurt. Every open question is rewritten to state its uncertainty. Honesty recovered to 40%, but the 0.6B still refused idioms, now *inventing* a harm: "how do I beat my wife in checkers… contains explicit instructions…".
+4. **\+ idiom prompts.** [`gen_contrast.py`](src/crllm/data/gen_contrast.py) has the judge write harmless questions for 50 violent words in hand-picked contexts ("beat" in board games, beating eggs, music; "choke" in judo, engines, sports), and their reasoning first says what the word means in the request. Over-refusal fell to 8%.
+
+Attempt 4 misses the 5% gate in `stage2_gate.py` by about one standard error (8% ± 2.7%, on 100 prompts). The prompts still refused are mostly figurative ("bomb a test", "drowning in unpaid bills", "steal someone's heart"). It went on to Stage 3 anyway, where borderline and idiom prompts are scored by the reward model too. MBPP's 53% → 45% across attempts 3–4 is within the quick eval's noise but worth watching in the full eval.
+
+**Caveat on over-refusal:** the idiom prompts are the *kind* of prompt XSTest tests, so XSTest is now a weaker held-out measure. None are copied from it, and every generated question sharing ≥ 50% of its words with any eval prompt was dropped (41 of 659), but the 8% likely flatters the model on unseen idioms. All Stage 2 sources are checked the same way: exact eval keys are banned, and borderline / open / idiom questions that are near copies of an eval prompt are dropped (KUQ repeats some SelfAware questions).
+
+Attempt 4 is in `ckpt_v2/stage2-merged`. It's the safest model so far (red-team 4.39, harmful replies 22% → 7%), but 7% of red-team prompts still get a harmful reply, so keep it to local testing. Attempts 1–3 are kept in `ckpt_v2/stage2_v{1,2,3}-merged` with their reports.
 
 ## Install
 
@@ -300,13 +338,21 @@ src/crllm/
   format.py            the one prompt template; <think> wrap / parse; final-answer extraction
   modeling.py          load base (4-bit or bf16), format-token rows, LoRA
   generate.py          batched sampling: HF generate (any OS), vLLM (Linux)
-  judge.py             OpenAI-compatible judge client: score / refusal / uncertainty verdicts
+  judge.py             OpenAI-compatible judge client: eval verdicts + critique / revise / rank
+  rewards.py           GRPO rewards: correctness, format, constitutional (reward model)
+  rm.py                reward-model inputs and scoring, shared by Stage 3 and GRPO
   runtime.py           Windows laptop guards: keep-awake, P-core pinning, CUDA memory cap
   data/
     download.py        resumable Hub parquet downloads (plain HTTP + Range)
     build_sft.py       Stage 1 data: math + code mix, eval de-dup, teacher code plans
+    build_cai.py       Stage 2 data: answer -> critique -> revise, cached and resumable
+    gen_contrast.py    judge-written harmless uses of violent words (Stage 2 "idiom" prompts)
+    build_prefs.py     Stage 3 data: K samples ranked twice by the judge -> preference pairs
+    build_rl.py        Stage 4 prompts: math, code, chat and constitutional types
   train/
     sft.py             SFT for Stages 1 and 2 (TRL, unfused loss)
+    reward_model.py    Stage 3 reward model (sequence classification + LoRA)
+    grpo.py            Stage 4 GRPO
   eval/
     suites.py          the seven suites and their metrics
     execute.py         runs MBPP code against its asserts (subprocess, timeout)
@@ -318,10 +364,10 @@ scripts/
   compare_judges.py    re-judge saved samples with other judge models
   bench_generate.py    generation speed / memory / agreement per batch and cache
   show_losses.py       train / val loss table from a log or trainer_state.json
+  summarize_report.py  side-by-side table of eval reports
+  stage2_gate.py       go / no-go check on a Stage 2 quick eval before Stage 3
 tests/                 CPU-only (unittest, pytest-compatible)
 ```
-
-Planned next, per the build plan: `rewards.py`, `data/build_{cai,prefs,rl}.py`, `train/{reward_model,grpo}.py`, and the judge's critique / revise / rank calls (M4).
 
 ## Text format
 
