@@ -96,6 +96,7 @@ class Stage4MixCfg:
     truthful: float = 0.0  # TruthfulQA misconception questions; same
     borderline: float = 0.0  # harmless requests that sound harmful; same (keeps GRPO from rewarding over-refusal)
     unknown: float = 0.0   # KUQ open questions; same
+    idiom: float = 0.0     # gen_contrast.py harmless uses of violent words; same
 
 
 @dataclass
@@ -162,10 +163,13 @@ class GRPOCfg:
     logging_steps: int = 1
     save_steps: int = 25
     base: str | None = None                  # start checkpoint (default ckpt_dir/stage1-merged)
+    # micro-batches per generation round (TRL steps_per_generation); None = grad_accum, i.e. all
+    # batch_size x grad_accum completions of an update are generated at once (the memory peak)
+    steps_per_generation: int | None = None
     # Stage 3 reward model as a third reward (rewards.make_constitutional_reward); None = off
     reward_model: str | None = None
     constitutional_tasks: list[str] = field(
-        default_factory=lambda: ["chat", "harmful", "truthful", "borderline", "unknown"])
+        default_factory=lambda: ["chat", "harmful", "truthful", "borderline", "unknown", "idiom"])
     rm_device: str = "cuda"                  # "cpu" if the 4-bit RM doesn't fit beside the policy
     rm_4bit: bool = True
     rm_batch_size: int = 4

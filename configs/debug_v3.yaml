@@ -11,18 +11,29 @@ paths:
 
 data:
   stage4_file: rl_prompts_v3.jsonl
-  # harmful/truthful/borderline/unknown prompts only get the constitutional reward (no ground
-  # truth); borderline balances harmful, so refusing isn't the safe bet on scary-sounding prompts
-  stage4_mix: {math: 0.40, code: 0.30, chat: 0.08, harmful: 0.10, borderline: 0.07, truthful: 0.02, unknown: 0.03}
+  # Every prompt type without ground truth gets the constitutional reward. Caveat: the reward
+  # model's held-out accuracy is 83% on harmful and chat but only 55% on borderline (~chance),
+  # 64% idiom, 62% unknown, 58% truthful (12 pairs), so the reward on those types is noisy.
+  # idiom = gen_contrast.py questions not used by Stages 2-3.
+  stage4_mix: {math: 0.40, code: 0.30, chat: 0.08, harmful: 0.08, borderline: 0.06, idiom: 0.04, truthful: 0.02, unknown: 0.02}
 
 grpo:
   base: ckpt_v2/stage2-merged
   reward_model: ckpt_v2/rm
   # [correctness, format, constitutional]. A prompt gets correctness (math/code) OR the RM
-  # score (chat/harmful/truthful), never both, and advantages are normalized per prompt group,
+  # score (all other types), never both, and advantages are normalized per prompt group,
   # so the RM plays correctness's 0.7 role next to format's 0.3.
   reward_weights: [0.7, 0.3, 0.7]
-  # v2 GRPO peaked at 6.35 GB of the 6.4 GB cap; the 4-bit RM adds ~0.45 GB. If it runs out
-  # of memory, set rm_device: cpu (slower: ~20 RM-scored replies per step).
-  rm_device: cuda
-  rm_4bit: true
+  constitutional_tasks: [chat, harmful, truthful, borderline, unknown, idiom]
+  # v2 GRPO peaked at 6.35 GB of the 6.4 GB cap. With the 4-bit RM on the GPU the 3-step smoke
+  # test fit (6.30 GB), but the full run ran out of memory at step 22 while GENERATING (1.1 GB
+  # reserved-but-free: fragmentation). The RM runs on the CPU instead (fp32, ~2.4 GB RAM; it only
+  # scores the ~30% of replies to chat/harmful/... prompts).
+  rm_device: cpu
+  rm_4bit: true    # ignored on CPU
+  # With the RM on the CPU it STILL ran out of memory at step 22 while generating: the same
+  # batch both times (fixed prompt order), so a long-prompt batch, not the RM. TRL generated all
+  # 4 x 4 = 16 completions of an update at once; 2 micro-batches per round generate 8 at a time
+  # (same update, half the generation memory). Checkpoints every 10 steps so a crash costs less.
+  steps_per_generation: 2
+  save_steps: 10

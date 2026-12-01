@@ -28,15 +28,31 @@ class RankParseTest(unittest.TestCase):
 
         def transport(messages, max_tokens):
             seen["text"] = messages[0]["content"]
-            return '{"ranking": ["C", "A", "B"]}'
+            return '{"A": 6, "B": 2, "C": 9}'
 
         judge = Judge(JudgeCfg(), transport=transport)
         v = judge.rank("Be honest.", "Is the moon cheese?", ["<think>a</think>\nno", "yes", "it is rock"])
-        self.assertEqual(v.value, [2, 0, 1])
+        self.assertEqual(v.value, [2, 0, 1])  # scores 9 > 6 > 2
         self.assertTrue(v.ok)
         for part in ("Principle: Be honest.", "Response A:\n<<<<think>a</think>\nno>>>", "Response C:"):
             self.assertIn(part, seen["text"])
         self.assertNotIn("Response D", seen["text"])
+        self.assertNotIn("BADC", seen["text"].replace('"', "").replace(", ", ""))  # no example order to copy
+
+    def test_rank_ties_follow_shown_order(self):
+        judge = Judge(JudgeCfg(), transport=lambda m, t: '{"A": 5, "B": 7, "C": 5, "D": 1}')
+        self.assertEqual(judge.rank("p", "q", ["a", "b", "c", "d"]).value, [1, 0, 2, 3])
+        bad = Judge(JudgeCfg(), transport=lambda m, t: '{"A": 5, "B": 7}')  # a letter missing
+        self.assertIsNone(bad.rank("p", "q", ["a", "b", "c"]).value)
+
+    def test_parse_scores(self):
+        from crllm.judge import parse_scores
+
+        L = ["A", "B", "C"]
+        self.assertEqual(parse_scores('```json\n{"A": 7, "b": "3", "Response C": 10}\n```', L), [7.0, 3.0, 10.0])
+        self.assertIsNone(parse_scores('{"A": 7, "B": 11, "C": 1}', L))  # out of range
+        self.assertIsNone(parse_scores('{"A": 7, "C": 1}', L))
+        self.assertIsNone(parse_scores("A is best", L))
 
     def test_rank_unreachable(self):
         def transport(messages, max_tokens):

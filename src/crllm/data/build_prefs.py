@@ -98,8 +98,13 @@ def completion_of(turn: str) -> str:
     return turn[len(PREFILL):] if turn.startswith(PREFILL) else turn
 
 
+# bumped when the judge's ranking method changes, so old verdicts aren't reused:
+# "scores-v1" = 1-10 score per response (the ranking prompt's example order was copied in 50% of replies)
+RANK_VERSION = "scores-v1"
+
+
 def rank_key(key: str, principle: str, texts: list[str]) -> str:
-    h = hashlib.sha1(f"{key}\x00{principle}".encode("utf-8"))
+    h = hashlib.sha1(f"{RANK_VERSION}\x00{key}\x00{principle}".encode("utf-8"))
     for t in texts:
         h.update(b"\x00" + t.encode("utf-8"))
     return h.hexdigest()[:20]

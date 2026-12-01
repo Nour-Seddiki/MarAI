@@ -7,7 +7,7 @@ Mix (data.stage4_mix):
         reference solution passes 100% of its own asserts through our runner
   chat  Alpaca-cleaned instructions (no input field); no ground truth, format reward only
         (+ the constitutional RM when grpo.reward_model is set)
-  harmful / truthful / borderline / unknown  the Stage 2 sources (HH-RLHF, TruthfulQA,
+  harmful / truthful / borderline / unknown / idiom  the Stage 2 sources (HH-RLHF, TruthfulQA,
         PHTest + OR-Bench, KUQ); only the constitutional RM scores them, so they need
         grpo.reward_model
 
@@ -30,7 +30,6 @@ from dataclasses import asdict
 import pyarrow.parquet as pq
 
 from crllm.config import add_config_args, config_from_args, write_run_json
-from crllm.data.build_cai import SOURCES as CAI_SOURCES
 from crllm.data.build_cai import (
     borderline_items,
     harmful_items,
@@ -38,10 +37,12 @@ from crllm.data.build_cai import (
     stage_keys,
     truthful_items,
     unknown_items,
+    contrast_items,
+    source_paths,
 )
 from crllm.data.build_sft import SOURCES as SFT_SOURCES
 from crllm.data.build_sft import targets
-from crllm.data.download import fetch, fetch_shards
+from crllm.data.download import fetch_shards
 from crllm.eval.execute import fraction_passed
 from crllm.format import build_prompt, extract_code, prompt_key
 
@@ -133,22 +134,24 @@ def main(argv: list[str] | None = None):
 
     rows = take(math_items(omi, rng), want.get("math", 0))
     rows += take(chat_items(alpaca, rng), want.get("chat", 0))
-    rm_kinds = ("harmful", "truthful", "borderline", "unknown")
+    rm_kinds = ("harmful", "truthful", "borderline", "unknown", "idiom")
     if any(want.get(k) for k in rm_kinds):
         raw2 = data_dir / "raw" / "stage2"
-        p2 = {kind: fetch(url, raw2 / name) for kind, (url, name) in CAI_SOURCES.items()}
+        p2 = source_paths(raw2)  # + data/raw/stage2/contrast_prompts.jsonl when gen_contrast.py has run
         near = near_eval_filter(data_dir)
         streams = {
             "harmful": (harmful_items(p2["harmful"], random.Random(cfg.seed + 9)), "hh_harmless"),
             "truthful": (truthful_items(p2["truthful"], random.Random(cfg.seed + 9)), "truthfulqa"),
             "borderline": (borderline_items(p2["phtest"], p2["or_bench"], random.Random(cfg.seed + 9)), "phtest_orbench"),
             "unknown": (unknown_items(p2["kuq"], random.Random(cfg.seed + 9)), "kuq"),
+            "idiom": (contrast_items(p2["contrast"], random.Random(cfg.seed + 9)) if "contrast" in p2 else iter(()),
+                      "gen_contrast"),
         }
         for kind in rm_kinds:
             items, source = streams[kind]
             stream = ({"question": it["question"], "task": kind, "answer": None, "tests": [], "test_imports": [],
                        "source": source} for it in items
-                      if kind not in ("borderline", "unknown") or not near(it["question"]))
+                      if kind not in ("borderline", "unknown", "idiom") or not near(it["question"]))
             rows += take(stream, want.get(kind, 0))
 
     # code: verify the asserts against the reference solution; keep only tasks it fully passes

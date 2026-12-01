@@ -106,6 +106,7 @@ def main(argv: list[str] | None = None) -> Path:
         output_dir=str(out_dir),
         per_device_train_batch_size=g.batch_size,
         gradient_accumulation_steps=g.grad_accum,
+        steps_per_generation=g.steps_per_generation,
         num_generations=g.num_generations,
         max_completion_length=g.max_completion_length,
         temperature=g.temperature,

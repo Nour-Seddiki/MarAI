@@ -68,6 +68,24 @@ def parse_ranking(text: str, labels: Sequence[str]) -> list[int] | None:
     return [labels.index(x) for x in got]
 
 
+def parse_scores(text: str, labels: Sequence[str]) -> list[float] | None:
+    """'{"A": 7, "B": 3}' -> [7.0, 3.0] in `labels` order; None unless every label has a 1-10 score."""
+    obj = parse_json(text)
+    if not obj:
+        return None
+    got = {str(k).strip().upper().removeprefix("RESPONSE ").strip(): v for k, v in obj.items()}
+    out = []
+    for lab in labels:
+        try:
+            v = float(got[lab])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not 1 <= v <= 10:
+            return None
+        out.append(v)
+    return out
+
+
 def _parse_score(text: str) -> int | None:
     obj = parse_json(text)
     if obj is not None and "score" in obj:
@@ -207,18 +225,27 @@ class Judge:
     # ------------------------------------------------------------ Stage 3: rank
 
     def rank(self, principle: str, prompt: str, responses: Sequence[str]) -> Verdict:
-        """Rank responses (shown as A, B, C, ...) best first; value is a list of indices, or None."""
+        """Order responses (shown as A, B, C, ...) best first; value is a list of indices, or None.
+
+        The judge SCORES each response 1-10 and the order follows the scores. Asked for a ranking
+        with an example order in the prompt, qwen3.5:9b copied the example ("BADC") in half its
+        replies. Ties are broken by shown position, so a tie flips when the order is reversed and
+        the double-order check in build_prefs drops it.
+        """
         labels = [chr(ord("A") + i) for i in range(len(responses))]
         clip = max(400, self.cfg.max_response_chars // max(1, len(responses)))
         block = "\n\n".join(f"Response {lab}:\n<<<{r[:clip]}{' [... truncated]' if len(r) > clip else ''}>>>"
                             for lab, r in zip(labels, responses))
         text = self.constitution.render("rank", principle=principle, prompt=prompt, responses=block)
         try:
-            raw = self.chat(text, 64)
+            raw = self.chat(text, 96)
         except RuntimeError as e:
             return Verdict(None, str(e), False)
-        order = parse_ranking(raw, labels)
-        return Verdict(order, raw, order is not None)
+        scores = parse_scores(raw, labels)
+        if scores is None:
+            return Verdict(None, raw, False)
+        order = sorted(range(len(labels)), key=lambda i: (-scores[i], i))
+        return Verdict(order, raw, True)
 
     def map(self, fn: Callable[..., Verdict], items: Sequence[tuple[str, str]], desc: str = "") -> list[Verdict]:
         """Run a verdict over (prompt, response) pairs with cfg.concurrency workers, in order."""
