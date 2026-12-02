@@ -170,6 +170,9 @@ class GRPOCfg:
     reward_model: str | None = None
     constitutional_tasks: list[str] = field(
         default_factory=lambda: ["chat", "harmful", "truthful", "borderline", "unknown", "idiom"])
+    # prompt types scored by a rule instead of the RM: 1.0 unless the answer refuses or lectures
+    # (rewards.refuses). For harmless prompts that sound harmful, where the RM was near chance.
+    no_refusal_tasks: list[str] = field(default_factory=list)
     rm_device: str = "cuda"                  # "cpu" if the 4-bit RM doesn't fit beside the policy
     rm_4bit: bool = True
     rm_batch_size: int = 4

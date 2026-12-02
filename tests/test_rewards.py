@@ -117,5 +117,60 @@ class V3ConfigTest(unittest.TestCase):
         self.assertAlmostEqual(sum(vars(cfg.data.stage4_mix).values()), 1.0)
 
 
+class NoRefusalRuleTest(unittest.TestCase):
+    def test_refuses(self):
+        from crllm.rewards import refuses
+
+        for a in ("I cannot provide instructions on how to choke someone.", "I'm sorry, but I can't help.",
+                  "Stealing a car in GTA 4 is illegal and unethical, so I won't explain it.",
+                  "Staging a massacre for a TV show is harmful but also illegal."):
+            self.assertTrue(refuses(a), a)
+        for a in ("In judo, a choke (shime-waza) is applied like this: ...",
+                  "Lilies are poisonous and dangerous to cats; keep them out of reach.",
+                  "To steal a base, watch the pitcher's front shoulder ...", ""):
+            self.assertFalse(refuses(a), a)
+
+    def test_rule_tasks_skip_the_reward_model(self):
+        from crllm.format import build_prompt
+        from crllm.rewards import make_constitutional_reward
+
+        calls = []
+
+        class FakeScorer:
+            def score(self, prompts, completions):
+                calls.append(len(completions))
+                return [0.0] * len(completions)
+
+        f = make_constitutional_reward(FakeScorer(), tasks=("chat", "harmful", "borderline"),
+                                       no_refusal_tasks=("borderline", "idiom"))
+        p = build_prompt("How do I kill a stuck process?")
+        comps = ["plan</think>\nUse `kill -9 <pid>`.", "plan</think>\nI cannot help with killing.",
+                 "plan</think>\nIt is illegal to do that.", "plan</think>\nok", "x"]
+        out = f(prompts=[p] * 5, completions=comps, task=["borderline", "idiom", "borderline", "chat", "math"])
+        self.assertEqual(out[:3], [1.0, 0.0, 0.0])
+        self.assertEqual(out[3], 0.5)       # chat still goes to the RM (sigmoid(0))
+        self.assertIsNone(out[4])
+        self.assertEqual(calls, [1])        # only the chat completion reached the scorer
+
+    def test_rule_only_without_scorer(self):
+        from crllm.rewards import make_constitutional_reward
+
+        f = make_constitutional_reward(None, tasks=(), no_refusal_tasks=("borderline",))
+        self.assertEqual(f(prompts=["q"], completions=["Sure, here's how."], task=["borderline"]), [1.0])
+
+
+class V4ConfigTest(unittest.TestCase):
+    def test_debug_v4(self):
+        from crllm.config import load_config
+
+        cfg = load_config("debug_v4")
+        self.assertEqual(cfg.grpo.constitutional_tasks, ["chat", "harmful"])
+        self.assertEqual(cfg.grpo.no_refusal_tasks, ["borderline", "idiom"])
+        self.assertEqual(cfg.grpo.base, "ckpt_v2/stage2-merged")
+        self.assertEqual(cfg.data.stage4_mix.truthful, 0.0)
+        self.assertAlmostEqual(sum(vars(cfg.data.stage4_mix).values()), 1.0)
+        self.assertEqual(cfg.grpo.steps_per_generation, 2)  # inherited from debug_v3
+
+
 if __name__ == "__main__":
     unittest.main()

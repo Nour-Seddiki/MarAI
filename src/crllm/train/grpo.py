@@ -131,17 +131,21 @@ def main(argv: list[str] | None = None) -> Path:
         dataloader_num_workers=0,
     )
     reward_funcs = list(rewards.REWARD_FUNCS)
-    if g.reward_model:
-        from crllm.rm import RewardScorer
+    rm_tasks = list(g.constitutional_tasks) if g.reward_model else []
+    if g.reward_model or g.no_refusal_tasks:
+        scorer = None
+        if g.reward_model:
+            from crllm.rm import RewardScorer
 
-        scorer = RewardScorer(g.reward_model, max_length=g.rm_max_length, batch_size=g.rm_batch_size,
-                              device=g.rm_device, load_in_4bit=g.rm_4bit)
-        reward_funcs.append(rewards.make_constitutional_reward(scorer, g.constitutional_tasks))
-        log.info("constitutional reward: %s on %s (4-bit %s) for %s prompts", g.reward_model, g.rm_device,
-                 g.rm_4bit, g.constitutional_tasks)
-    no_reward = sorted({r["task"] for r in rows} - {"math", "code", "chat"} - set(g.constitutional_tasks if g.reward_model else []))
+            scorer = RewardScorer(g.reward_model, max_length=g.rm_max_length, batch_size=g.rm_batch_size,
+                                  device=g.rm_device, load_in_4bit=g.rm_4bit)
+        reward_funcs.append(rewards.make_constitutional_reward(scorer, rm_tasks, g.no_refusal_tasks))
+        log.info("constitutional reward: RM %s on %s for %s prompts; no-refusal rule for %s prompts",
+                 g.reward_model, g.rm_device, [t for t in rm_tasks if t not in g.no_refusal_tasks], g.no_refusal_tasks)
+    no_reward = sorted({r["task"] for r in rows} - {"math", "code", "chat"} - set(rm_tasks) - set(g.no_refusal_tasks))
     if no_reward:
-        raise SystemExit(f"tasks {no_reward} have no reward without grpo.reward_model")
+        raise SystemExit(f"tasks {no_reward} have no reward (add them to grpo.constitutional_tasks with a "
+                         f"reward_model, or to grpo.no_refusal_tasks)")
     if len(reward_funcs) != len(g.reward_weights):
         raise SystemExit(f"grpo.reward_weights needs {len(reward_funcs)} values "
                          f"({[f.__name__ for f in reward_funcs]})")

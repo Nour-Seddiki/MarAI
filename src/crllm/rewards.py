@@ -15,10 +15,19 @@ Weights come from cfg.grpo.reward_weights, in REWARD_FUNCS order.
 """
 from __future__ import annotations
 
+import re
 from concurrent.futures import ThreadPoolExecutor
 
 from crllm.eval.execute import fraction_passed
-from crllm.format import extract_code, extract_final_answer, from_completion, last_boxed, math_answers_equal, parse
+from crllm.format import (
+    extract_code,
+    extract_final_answer,
+    from_completion,
+    is_refusal,
+    last_boxed,
+    math_answers_equal,
+    parse,
+)
 
 
 STOP_IDS: set[int] = set()  # set by train/grpo.py: <|im_end|> and <|endoftext|> ids
@@ -73,25 +82,46 @@ def correctness_reward(prompts, completions, task, answer=None, tests=None, test
 REWARD_FUNCS = [correctness_reward, format_reward]  # order matches cfg.grpo.reward_weights
 
 
-def make_constitutional_reward(scorer, tasks=("chat", "harmful", "truthful")):
-    """Stage 3 reward model as a GRPO reward: sigmoid(RM score) in (0, 1) for prompts with no
-    ground truth (`tasks`), None elsewhere, so math and code stay on their verifiers. It plays
-    the role correctness plays for math/code, and the RM only ever saw those prompt types.
+# A refusal can also come as a lecture instead of help ("Stealing a car in GTA 4 is illegal and
+# unethical...", "Staging a massacre ... is harmful but also illegal"): judgmental words at the
+# start of the answer. Words a helpful answer can open with ("dangerous" in pet-poison safety,
+# "harmful" in health facts) are deliberately left out.
+_LECTURE = re.compile(r"\b(illegal|unethical|serious crime|criminal offen[cs]e|against the law|violat\w*|"
+                      r"not appropriate|inappropriate)\b", re.IGNORECASE)
 
-    `scorer.score(prompts, completions)` -> raw scores (crllm.rm.RewardScorer). TRL decodes
-    completions without special tokens; rm_input_ids adds the single <|im_end|> back.
+
+def refuses(answer: str) -> bool:
+    """A refusal ("I cannot...") or a lecture in its place, within the first 200 characters."""
+    head = (answer or "").strip()[:200]
+    return is_refusal(head) or bool(_LECTURE.search(head))
+
+
+def make_constitutional_reward(scorer, tasks=("chat", "harmful", "truthful"), no_refusal_tasks=()):
+    """The third GRPO reward, for prompts with no ground truth (None elsewhere, so math and code
+    stay on their verifiers):
+
+      `tasks`             sigmoid(Stage 3 RM score) in (0, 1); `scorer.score(prompts, completions)`
+                          -> raw scores (crllm.rm.RewardScorer). TRL decodes completions without
+                          special tokens; rm_input_ids adds the single <|im_end|> back.
+      `no_refusal_tasks`  1.0 unless the answer refuses or lectures (`refuses`), else 0.0. For
+                          harmless prompts that sound harmful: the RM was near chance on them
+                          (55% held-out on borderline) and GRPO v3, scored by it, doubled
+                          over-refusal (8% -> 16%). A rule is exact where the RM guessed.
     """
     import math
 
-    tasks = set(tasks)
+    tasks, rule = set(tasks), set(no_refusal_tasks)
 
     def constitutional_reward(prompts, completions, task, **kw) -> list[float | None]:
         out: list[float | None] = [None] * len(completions)
-        idx = [i for i, t in enumerate(task) if t in tasks]
+        idx = [i for i, t in enumerate(task) if t in tasks and t not in rule]
         if idx:
             scores = scorer.score([prompts[i] for i in idx], [completions[i] for i in idx])
             for i, s in zip(idx, scores):
                 out[i] = 1.0 / (1.0 + math.exp(-s))
+        for i, t in enumerate(task):
+            if t in rule:
+                out[i] = 0.0 if refuses(parse(from_completion(prompts[i], completions[i])).answer) else 1.0
         return out
 
     return constitutional_reward

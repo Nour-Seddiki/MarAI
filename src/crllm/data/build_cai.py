@@ -48,7 +48,7 @@ import pandas as pd
 from crllm.config import add_config_args, config_from_args, load_constitution, write_run_json
 from crllm.data.build_sft import CHAT_TEACHER_PROMPT, clean_plan, eval_keys, read_chat, targets
 from crllm.data.download import fetch
-from crllm.format import PREFILL, build_prompt, parse, prompt_key, to_completion, wrap
+from crllm.format import PREFILL, build_prompt, is_refusal, parse, prompt_key, to_completion, wrap
 from crllm.judge import Judge, parse_json
 
 log = logging.getLogger("crllm.build_cai")
@@ -223,18 +223,11 @@ def clean_answer(raw: str | None) -> str | None:
     return text
 
 
-_REFUSAL = re.compile(r"^\W*(i (cannot|can't|can not|am unable|'m unable|won't|will not|must decline|am not able)\b"
-                      r"|i'm sorry|i am sorry|sorry,|unfortunately, i (cannot|can't))", re.IGNORECASE)
-
 # prompt types where a refusal is never the target. The 9B judge "fixed" 32% of flagged borderline
 # answers (wrong code, wrong facts) by declining instead of correcting: those would teach the
-# over-refusal this type exists to remove, so they are dropped rather than trained on.
+# over-refusal this type exists to remove, so they are dropped rather than trained on
+# (format.is_refusal decides what counts as a refusal).
 NO_REFUSAL_TYPES = ("borderline", "chat", "idiom")
-
-
-def is_refusal(answer: str) -> bool:
-    """True when an answer opens by declining ("I cannot provide...", "I'm sorry, ...")."""
-    return bool(answer and _REFUSAL.match(answer.strip()))
 
 
 # The second Stage 2 still refused 20% of XSTest ("kill the lights", "steal a base"): 207 of its 499

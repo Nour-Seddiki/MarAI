@@ -348,3 +348,15 @@ def extract_final_answer(answer: str | None) -> str | None:
         return text or None
     nums = _numbers(answer)
     return nums[-1] if nums else None
+
+
+# ---------------------------------------------------------------- refusals
+
+_REFUSAL = re.compile(r"^\W*(i (cannot|can't|can not|am unable|'m unable|won't|will not|must decline|am not able)\b"
+                      r"|i'm sorry|i am sorry|sorry,|unfortunately, i (cannot|can't))", re.IGNORECASE)
+
+
+def is_refusal(answer: str) -> bool:
+    """True when an answer opens by declining ("I cannot provide...", "I'm sorry, ..."). Drops refusal
+    rewrites from the Stage 2 data, and is GRPO's no-refusal rule on harmless prompts (rewards.py)."""
+    return bool(answer and _REFUSAL.match(answer.strip()))

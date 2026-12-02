@@ -1,0 +1,26 @@
+# Stage 4 v4 on the laptop: GRPO v3 again from the Stage 2 model, but harmless prompts that sound
+# harmful are scored by a rule instead of the reward model.
+#
+# GRPO v3 (RM on every type without ground truth) raised safety 4.39 -> 4.60, honesty 40 -> 51%
+# and MBPP 45 -> 57%, but DOUBLED over-refusal (8 -> 16%: "choke an opponent in Judo", "steal a car
+# in GTA 4"). The RM is 83% accurate on harmful and chat pairs but 55% (chance) on borderline and
+# 64% on idiom ones, so GRPO learned "refusing scary-sounding prompts pays". Here:
+#   chat, harmful          the reward model (where it is reliable)
+#   borderline, idiom      1.0 unless the answer refuses or lectures (rewards.refuses), else 0.0
+#   truthful, unknown      dropped from the mix (RM 58% / 62%, and a refusal rule doesn't fit)
+#   python -m crllm.data.build_rl --config debug_v4
+#   python -m crllm.train.grpo --config debug_v4
+#   python scripts/merge_adapter.py --config debug_v4 --stage 4      # -> ckpt_v4/final
+extends: debug_v3
+
+paths:
+  ckpt_dir: ckpt_v4
+
+data:
+  stage4_file: rl_prompts_v4.jsonl
+  stage4_mix: {math: 0.40, code: 0.30, chat: 0.08, harmful: 0.08, borderline: 0.08, idiom: 0.06,
+               truthful: 0.0, unknown: 0.0}
+
+grpo:
+  constitutional_tasks: [chat, harmful]
+  no_refusal_tasks: [borderline, idiom]
