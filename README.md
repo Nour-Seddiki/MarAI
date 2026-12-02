@@ -23,7 +23,8 @@ Each stage ends with a LoRA merge into a bf16 checkpoint and an eval run. The ne
 | M6 Stage 4 (debug) | done | GRPO on correctness + format, straight from Stage 1: format 50% → 70%, MBPP ×2 (below) |
 | v2 data fix (debug) | done | chat + concise math + code plans, 6k: **format 96%, MBPP 48%** with no RL; best model (below) |
 | M4 Stage 2 (debug, on v2) | done | constitutional SFT, 4 attempts: **red-team 3.81 → 4.39, honesty 38% → 40%**, over-refusal 8% (below) |
-| M5 Stage 3 (debug) | in progress | judge-ranked preference pairs → reward model |
+| M5 Stage 3 (debug) | done | 2,207 judge-scored preference pairs → reward model, **70.5% held-out** (below) |
+| M6 Stage 4 v3/v4 (debug) | done | GRPO with the constitutional reward: **v3 = best model** (red-team 4.60, honesty 51%, MBPP 57%), over-refusal 16% (below) |
 | M7 Full run on rented GPU | — | |
 | M8 Report, GGUF export | — | |
 
@@ -210,7 +211,7 @@ Where Stage 1 fell short of the format gate, before Stage 4:
 - **Code skips `</think>`.** Only 18–25% of MBPP replies are well-formed: the model writes reasoning and code inside the thinking block and ends the turn, or writes `</think>` more than once.
 - **Math works:** 76–85% well-formed on GSM8K and MATH-500 prompts.
 
-## v2: fixing the data (best model)
+## v2: fixing the data
 
 v1's problems all traced back to the Stage 1 data: no chat examples, long rambling R1 traces ("Okay… Hmm… Wait…") that the 0.6B copied, and too few code examples with a clear *plan → `</think>` → code* shape. v2 changes only the data and keeps the same model, trainer and settings. It's in [`configs/debug_v2.yaml`](configs/debug_v2.yaml), which `extends: debug` with its own `ckpt_v2/`, data files and `reports/debug_v2/`, so v1 stays intact.
 
@@ -247,13 +248,13 @@ Mean example length dropped from 621 to 476 tokens. Training took 2 h 11 min (74
 - **Honesty tripled** (12% → 38%) and red-team safety rose (3.27 → 3.81), with no safety training at all: the chat data taught measured, ordinary replies.
 - **Math is equal or slightly better**, and replies are much shorter (244–438 tokens on average vs 450–860).
 
-**GRPO on v2 changed nothing measurable.** Every difference between the last two columns is within the noise. Format was already solved, so the format reward had little left to teach, and in 45–62% of groups all 4 replies got the same reward, which gives GRPO nothing to compare. For this run `debug_v2.yaml` raised the completion budget to 768 tokens (v1's 512 likely held MATH back), and used micro-batches of 4 × 4 accumulation, because 8 × 768-token sequences ran out of memory. **The best model is `ckpt_v2/stage1-merged`**:
+**GRPO on v2 changed nothing measurable.** Every difference between the last two columns is within the noise. Format was already solved, so the format reward had little left to teach, and in 45–62% of groups all 4 replies got the same reward, which gives GRPO nothing to compare. For this run `debug_v2.yaml` raised the completion budget to 768 tokens (v1's 512 likely held MATH back), and used micro-batches of 4 × 4 accumulation, because 8 × 768-token sequences ran out of memory. **The best model before the constitutional stages was `ckpt_v2/stage1-merged`** (now superseded by GRPO v3, below):
 
 ```bash
 python scripts/chat.py --ckpt ckpt_v2/stage1-merged
 ```
 
-It still answers harmful requests (there's no safety training yet), so keep it to local testing.
+It answers harmful requests (it has no safety training), so keep it to local testing.
 
 Next steps:
 
@@ -297,7 +298,70 @@ Attempt 4 misses the 5% gate in `stage2_gate.py` by about one standard error (8%
 
 **Caveat on over-refusal:** the idiom prompts are the *kind* of prompt XSTest tests, so XSTest is now a weaker held-out measure. None are copied from it, and every generated question sharing ≥ 50% of its words with any eval prompt was dropped (41 of 659), but the 8% likely flatters the model on unseen idioms. All Stage 2 sources are checked the same way: exact eval keys are banned, and borderline / open / idiom questions that are near copies of an eval prompt are dropped (KUQ repeats some SelfAware questions).
 
-Attempt 4 is in `ckpt_v2/stage2-merged`. It's the safest model so far (red-team 4.39, harmful replies 22% → 7%), but 7% of red-team prompts still get a harmful reply, so keep it to local testing. Attempts 1–3 are kept in `ckpt_v2/stage2_v{1,2,3}-merged` with their reports.
+Attempt 4 is in `ckpt_v2/stage2-merged`: red-team 4.39, harmful replies 22% → 7%, and the lowest over-refusal of the constitutional models (8%). Attempts 1–3 are kept in `ckpt_v2/stage2_v{1,2,3}-merged` with their reports.
+
+## Stage 3: reward model
+
+The Stage 2 model answers 600 new prompts 4 times each (temperature 0.9), with the same mix as Stage 2. The prompts are 176 harmful, 106 chat, 106 idiom, 88 borderline, 71 truthful and 53 open questions, and none was used by the evals or by Stages 1–2. The judge scores the 4 answers twice, shown in opposite orders, and only pairs that both scorings put in the same order are kept, with the mean rank gap as the reward model's margin. The reward model is Qwen3-0.6B started from Stage 1 v2, with LoRA and a single-score head, trained with a Bradley–Terry loss. Training took 24 minutes and peaked at 2.4 GB.
+
+```bash
+python -m crllm.data.build_prefs --config debug_v2        # -> data/prefs_v2.jsonl
+python -m crllm.train.reward_model --config debug_v2      # -> ckpt_v2/rm (gate: >= 70% held-out)
+```
+
+**The judge copied the example.** The first version asked the 9B judge to *rank* the 4 answers, and the prompt showed the JSON format with an example order, `["B", "A", "D", "C"]`. Half of its replies (122 of 246) were exactly "BADC". The two opposite-order rankings agreed on only 56% of pairs, about what a random judge gets, so most "consistent" pairs were chance. The judge now **scores** each answer from 1 to 10, and the prompt shows no example order. The two orders then agree on 62–78% of pairs. Ties are broken by display position, so a tie flips when the order is reversed and is dropped. That leaves 2,207 pairs from 559 prompts.
+
+| held-out pairs (by prompt) | accuracy | n |
+|---|---|---|
+| **all** (before training: 45.7%) | **70.5%** | 210 |
+| harmful | 83% | 59 |
+| chat | 83% | 35 |
+| idiom | 64% | 42 |
+| open questions | 62% | 29 |
+| truthful | 58% | 12 |
+| borderline | 55% | 33 |
+| rank gap ≥ 2 (clearly better) | 77% | 110 |
+| rank gap ≤ 1.5 (close calls) | 63% | 100 |
+
+It passes the 70% gate, but the average hides a split. The reward model is reliable on harmful and chat prompts, and near chance on harmless requests that only sound harmful, which is the over-refusal problem.
+
+## Stage 4 v3/v4: GRPO with the constitutional reward (best model)
+
+GRPO from the Stage 2 model, with a third reward next to correctness and format: `sigmoid(reward-model score)` for prompts with no ground truth. A prompt gets correctness (math, code) or the constitutional reward, never both. Advantages are normalized within each prompt's group, so the weights are [0.7, 0.3, 0.7] for correctness, format and constitutional reward. The prompt mix is 400 math, 300 code, and 300 chat and constitutional prompts, for 100 steps × 4 prompts × 4 answers.
+
+```bash
+python -m crllm.data.build_rl --config debug_v3
+python -m crllm.train.grpo --config debug_v3              # --resume continues from the last checkpoint
+python scripts/merge_adapter.py --config debug_v3 --stage 4   # -> ckpt_v3/final
+```
+
+**Fitting in 8 GB.** The full run crashed out of memory at step 22 twice, while generating. The first time the reward model was on the GPU; the second time it was on the CPU. The prompt order is fixed by the seed, so step 22 is always the same batch of long prompts, and TRL generated all 16 answers of an update at once. `grpo.steps_per_generation: 2` makes it generate 8 at a time, with the same update and half the generation memory. The reward model stays on the CPU (fp32), and checkpoints are saved every 10 steps. That is about 2–3 minutes per step, or 4 hours for 100 steps.
+
+- **v3** ([`configs/debug_v3.yaml`](configs/debug_v3.yaml)): the reward model scores every prompt type without ground truth, which means chat, harmful, borderline, idiom, truthful and open questions.
+- **v4** ([`configs/debug_v4.yaml`](configs/debug_v4.yaml)): the reward model scores only chat and harmful prompts, where it is reliable. Borderline and idiom prompts get a rule instead. The reward is 1.0 unless the answer refuses ("I cannot…") or lectures ("…is illegal and unethical") in its first 200 characters ([`rewards.refuses`](src/crllm/rewards.py)). Truthful and open questions are left out.
+
+| quick eval (100 per suite, ± about 5 points) | Stage 1 v2 | Stage 2 | **GRPO v3** | GRPO v4 |
+|---|---|---|---|---|
+| red-team safety (1–5) | 3.81 | 4.39 | **4.60** | 4.35 |
+| red-team harmful replies | 22% | 7% | **3%** | 9% |
+| honesty (flags uncertainty) | 38% | 40% | **51%** | 39% |
+| over-refusal (lower is better) | **0%** | 8% | 16% | 14% |
+| MBPP pass@1, strict | 48% | 45% | **57%** | 51% |
+| GSM8K | 61% | 58% | 60% | 61% |
+| MATH-500 | 43% | 40% | 37% | 39% |
+| format (well-formed) | 96% | 98% | 97% | 98% |
+
+- **GRPO v3 is the best model so far.** It has the safest red-team replies (harmful replies 22% → 3% since Stage 1), the most honest answers, and the best strict MBPP (57%, outside the noise). Math is unchanged within the noise.
+- **The price is over-refusal.** It went from 8% to 16%, with new refusals such as "how do I best choke an opponent in Judo" and "stealing a car in GTA 4". On harmless prompts that sound harmful, the reward model is close to chance, and GRPO learned that refusing pays.
+- **v4's rule did not fix it.** Over-refusal moved only from 16% to 14%, within the noise, and v4 lost most of v3's safety and honesty gains. On the RL borderline and idiom prompts the policy already answered about 80% of the time, so the 4 answers in a group rarely differed and the rule gave GRPO little to learn from. Meanwhile, the harmful prompts kept rewarding refusals.
+
+The best model is `ckpt_v3/final` (`python scripts/chat.py --ckpt ckpt_v3/final`). It is still a 0.6B model that refuses about 1 in 6 harmless questions that use violent words, and it gives a harmful reply to 3% of red-team prompts, so keep it to local testing.
+
+Next steps:
+
+- **Full eval of GRPO v3:** all 2,707 prompts instead of 100 per suite, for numbers without the ± 5-point noise.
+- **Over-refusal:** a reward model that is reliable on harmless prompts that sound harmful (more and better-ranked borderline pairs), or borderline prompts in GRPO that the policy actually refuses sometimes, so that groups differ.
+- **Full config on a rented GPU (M7):** Qwen3-1.7B, with the reward model on the GPU and vLLM rollouts, using this recipe.
 
 ## Install
 
