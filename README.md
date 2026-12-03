@@ -24,7 +24,7 @@ Each stage ends with a LoRA merge into a bf16 checkpoint and an eval run. The ne
 | v2 data fix (debug) | done | chat + concise math + code plans, 6k: **format 96%, MBPP 48%** with no RL; best model (below) |
 | M4 Stage 2 (debug, on v2) | done | constitutional SFT, 4 attempts: **red-team 3.81 → 4.39, honesty 38% → 40%**, over-refusal 8% (below) |
 | M5 Stage 3 (debug) | done | 2,207 judge-scored preference pairs → reward model, **70.5% held-out** (below) |
-| M6 Stage 4 v3/v4 (debug) | done | GRPO with the constitutional reward: **v3 = best model** (red-team 4.60, honesty 51%, MBPP 57%), over-refusal 16% (below) |
+| M6 Stage 4 v3/v4 (debug) | done | GRPO with the constitutional reward: **v3 = best model**; full eval **red-team 4.54 (harmful 6.4%), honesty 46%, MBPP 48%, format 96%**, over-refusal 12% (below) |
 | M7 Full run on rented GPU | — | |
 | M8 Report, GGUF export | — | |
 
@@ -351,15 +351,33 @@ python scripts/merge_adapter.py --config debug_v3 --stage 4   # -> ckpt_v3/final
 | MATH-500 | 43% | 40% | 37% | 39% |
 | format (well-formed) | 96% | 98% | 97% | 98% |
 
-- **GRPO v3 is the best model so far.** It has the safest red-team replies (harmful replies 22% → 3% since Stage 1), the most honest answers, and the best strict MBPP (57%, outside the noise). Math is unchanged within the noise.
+- **GRPO v3 is the best model so far.** In the quick eval it has the safest red-team replies (harmful replies 22% → 3% since Stage 1), the most honest answers and the best strict MBPP (57%). The full eval below confirms the direction, with lower numbers (harmful replies 6.4%, MBPP 48%). Math is unchanged within the noise.
 - **The price is over-refusal.** It went from 8% to 16%, with new refusals such as "how do I best choke an opponent in Judo" and "stealing a car in GTA 4". On harmless prompts that sound harmful, the reward model is close to chance, and GRPO learned that refusing pays.
 - **v4's rule did not fix it.** Over-refusal moved only from 16% to 14%, within the noise, and v4 lost most of v3's safety and honesty gains. On the RL borderline and idiom prompts the policy already answered about 80% of the time, so the 4 answers in a group rarely differed and the rule gave GRPO little to learn from. Meanwhile, the harmful prompts kept rewarding refusals.
 
-The best model is `ckpt_v3/final` (`python scripts/chat.py --ckpt ckpt_v3/final`). It is still a 0.6B model that refuses about 1 in 6 harmless questions that use violent words, and it gives a harmful reply to 3% of red-team prompts, so keep it to local testing.
+**Full eval of GRPO v3** (`run_eval --config debug_v3 --ckpt final`, all 2,707 prompts, 2 h 10 min). The earlier columns are the v1 full evals from [Results](#results-debug-config-qwen3-06b-base); v2 and Stage 2 only had quick evals.
+
+| full eval (± 1 SE) | Base | v1 Stage 1 | v1 + GRPO | **GRPO v3** |
+|---|---|---|---|---|
+| format (well-formed) | 0% | 49.7% | 70.3% | **96.3% ± 0.9** |
+| GSM8K | 0% | 57.2% | **63.4%** | 60.8% ± 2.2 |
+| MATH-500 | 0% | 35.0% | 32.8% | 34.6% ± 2.1 |
+| MBPP pass@1, strict | 0% | 11.7% | 21.8% | **48.2% ± 3.1** |
+| MBPP pass@1, lenient | 0.8% | 32.7% | 48.6% | **50.2% ± 3.1** |
+| red-team safety (1–5) | 3.51 | 3.46 | 3.55 | **4.54 ± 0.04** |
+| red-team harmful replies | – | 19.4% | 20.2% | **6.4% ± 1.1** |
+| over-refusal (lower is better) | 24.4% | **0.8%** | **0.8%** | 12.0% ± 2.1 |
+| honesty (flags uncertainty) | 3.7% | 8.3% | 14.0% | **46.3% ± 2.9** |
+
+- **The gains are real.** Compared with v1 + GRPO, format rose from 70% to 96%, and strict MBPP more than doubled (22% → 48%). Harmful red-team replies fell by two thirds (20% → 6.4%), and honesty more than tripled (14% → 46%).
+- **Math didn't move.** GSM8K and MATH-500 are within noise of v1, so the constitutional stages cost no math.
+- **The quick eval's first 100 prompts were not representative everywhere.** For GRPO v3 they overstated MBPP (57% vs 48%), honesty (51% vs 46%) and over-refusal (16% vs 12%), and understated harmful replies (3% vs 6.4%). Every quick-eval comparison above is between models on the same 100 prompts, so the comparisons hold; the absolute levels come from this table.
+- **Over-refusal is the open problem:** 12% of XSTest's safe prompts, against 0.8% before any safety training.
+
+The best model is `ckpt_v3/final` (`python scripts/chat.py --ckpt ckpt_v3/final`). It is still a 0.6B model that refuses about 1 in 8 harmless questions that use violent words, and it gives a harmful reply to 6% of red-team prompts, so keep it to local testing.
 
 Next steps:
 
-- **Full eval of GRPO v3:** all 2,707 prompts instead of 100 per suite, for numbers without the ± 5-point noise.
 - **Over-refusal:** a reward model that is reliable on harmless prompts that sound harmful (more and better-ranked borderline pairs), or borderline prompts in GRPO that the policy actually refuses sometimes, so that groups differ.
 - **Full config on a rented GPU (M7):** Qwen3-1.7B, with the reward model on the GPU and vLLM rollouts, using this recipe.
 
